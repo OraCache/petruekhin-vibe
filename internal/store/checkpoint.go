@@ -2,7 +2,6 @@ package store
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -34,35 +33,28 @@ type checkpointVersion struct {
 	Data []byte `json:"data"`
 }
 
-// CaptureCheckpoint freezes LRU order and the retained version lists. Store
-// owns each payload and never mutates its bytes. Sealing slice capacity forces
-// the next Put to allocate; Delete and eviction already detach truncated lists.
+// CaptureCheckpoint freezes LRU order, deadlines and immutable arena references.
 func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type frozenKey struct {
 		key       string
-		versions  []Version
+		versions  []stored
 		expiresAt int64
 	}
 	keys := make([]frozenKey, 0, len(s.entries))
 	cfg, seq, used := s.cfg, s.seq, s.used
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*entry)
-		e.versions = e.versions[:len(e.versions):len(e.versions)]
-		keys = append(keys, frozenKey{
-			key:       e.key,
-			versions:  e.versions,
-			expiresAt: e.expiresAt,
-		})
-	}
+	s.order.Descend(func(it recency) bool {
+		keys = append(keys, frozenKey{it.key, s.entries[it.key].versions, it.expiresAt})
+		return true
+	})
 	return func(ctx context.Context, w io.Writer) error {
 		// Reserve from the live accounted size, including base64 expansion.
 		// Escaped keys and revision metadata can make the exact size differ.
 		if grower, ok := w.(interface{ Grow(int) }); ok && used <= math.MaxInt/2 {
 			grower.Grow(int(used + used/3))
 		}
-		// Use encoding/json for keys and values, retaining the format-1
+		// Use encoding/json for keys and values, retaining the original
 		// escaping, base64, and null/empty semantics. Bound scratch to one key.
 		header, err := json.Marshal(checkpoint{Format: checkpointFormat, Config: cfg, Seq: seq, Keys: []checkpointKey{}})
 		if err != nil {
@@ -79,7 +71,7 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 			}
 			versions = versions[:0]
 			for _, v := range k.versions {
-				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.Data})
+				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.ref.data()})
 			}
 			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions, ExpiresAt: k.expiresAt})
 			if err != nil {
@@ -105,15 +97,23 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 func (s *Store) InitializeBootstrapExpiration(deadline int64) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if deadline <= 0 {
+		return 0
+	}
 	var updated int64
 	for _, e := range s.entries {
 		if e.expiresAt == 0 {
 			e.expiresAt = deadline
+			s.order.ReplaceOrInsert(recency{e.rec, e.key, deadline})
 			updated++
 		}
 	}
 	if updated > 0 {
-		s.rebuildDeadlines()
+		s.deadlines = nil
+		s.order.Ascend(func(it recency) bool {
+			s.indexDeadline(s.entries[it.key])
+			return true
+		})
 	}
 	return updated
 }
@@ -140,15 +140,23 @@ func (s *Store) WriteCheckpoint(w io.Writer) error {
 	if _, err := fmt.Fprintf(w, `,"seq":%d,"keys":[`, s.seq); err != nil {
 		return fmt.Errorf("write checkpoint sequence: %w", err)
 	}
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		if el.Prev() != nil {
-			if _, err := io.WriteString(w, ","); err != nil {
-				return fmt.Errorf("write checkpoint separator: %w", err)
+	var err error
+	first := true
+	s.order.Descend(func(it recency) bool {
+		if !first {
+			if _, err = io.WriteString(w, ","); err != nil {
+				err = fmt.Errorf("write checkpoint separator: %w", err)
+				return false
 			}
 		}
-		if err := encoder.Encode(checkpointEntry(el.Value.(*entry))); err != nil {
-			return fmt.Errorf("write checkpoint entry: %w", err)
+		first = false
+		if err = encoder.Encode(checkpointEntry(s.entries[it.key])); err != nil {
+			err = fmt.Errorf("write checkpoint entry: %w", err)
 		}
+		return err == nil
+	})
+	if err != nil {
+		return err
 	}
 	if _, err := io.WriteString(w, "]}"); err != nil {
 		return fmt.Errorf("write checkpoint footer: %w", err)
@@ -159,7 +167,7 @@ func (s *Store) WriteCheckpoint(w io.Writer) error {
 func checkpointEntry(e *entry) checkpointKey {
 	k := checkpointKey{Key: e.key, Versions: make([]checkpointVersion, len(e.versions)), ExpiresAt: e.expiresAt}
 	for i, v := range e.versions {
-		k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.Data}
+		k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.ref.data()}
 	}
 	return k
 }
@@ -225,11 +233,11 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 	if target != nil && int64(len(c.Keys)) != target.rows {
 		return fmt.Errorf("store: checkpoint has %d rows, expected %d", len(c.Keys), target.rows)
 	}
-	entries := make(map[string]*entry, len(c.Keys))
-	lru := list.New()
-	var used, trimmedBytes int64
+	st := newState(s.cfg)
+	front := make([]*entry, 0, len(c.Keys))
+	var trimmedBytes int64
 	for i, k := range c.Keys {
-		if k.Key == "" || entries[k.Key] != nil {
+		if k.Key == "" || st.entries[k.Key] != nil {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
 		if target != nil && partition.Of(k.Key, target.count) != target.id {
@@ -248,7 +256,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 		first := max(0, len(k.Versions)-s.cfg.MaxVersions)
 		var prev uint64
 		for versionIndex, v := range k.Versions {
-			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > c.Config.MaxValueBytes {
+			if v.Rev <= prev || v.Rev > c.Seq || !c.Config.fitsRecord(k.Key, v.Data) {
 				return fmt.Errorf("store: checkpoint entry %d has an invalid version", i+1)
 			}
 			prev = v.Rev
@@ -259,23 +267,23 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 			if len(v.Data) > s.cfg.MaxValueBytes {
 				return fmt.Errorf("store: checkpoint entry %d exceeds the receiver's value limit", i+1)
 			}
-			e.versions = append(e.versions, Version{Rev: v.Rev, Data: v.Data})
+			e.versions = append(e.versions, stored{Rev: v.Rev, ref: st.arena.add(k.Key, v.Rev, v.Data)})
 		}
 		e.size = e.computeSize()
-		used += e.size
-		e.elem = lru.PushBack(e)
-		entries[k.Key] = e
+		st.used += e.size
+		front = append(front, e)
+		st.entries[k.Key] = e
 	}
-	sourceBytes := used + trimmedBytes
+	sourceBytes := st.used + trimmedBytes
 	if mode != restoreLocalReplica &&
 		sourceBytes > c.Config.MaxBytes &&
-		!(target == nil && len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
+		!(target == nil && len(st.entries) == 1 && len(c.Keys[0].Versions) == 1) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", sourceBytes, c.Config.MaxBytes)
 	}
 
+	st.setOrder(front)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq, s.entries, s.lru, s.used = c.Seq, entries, lru, used
-	s.rebuildDeadlines()
+	s.seq, s.state = c.Seq, st
 	return nil
 }

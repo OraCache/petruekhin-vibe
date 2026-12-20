@@ -253,6 +253,12 @@ func TestCrossRegionReplicationBacklogSnapshotsAndLeaderChanges(t *testing.T) {
 		}
 		return true
 	})
+	// Advance the Raft log past the retained tail without growing the WAN backlog.
+	for range 500 {
+		if _, err := a.clients[first].Delete(ctx, &pb.DeleteRequest{Key: "absent"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var revisions []uint64
 	for i := 0; i < 6; i++ {
 		out, err := a.clients[first].Put(ctx, &pb.PutRequest{Key: "k", Data: fmt.Append(nil, i)})
@@ -274,9 +280,10 @@ func TestCrossRegionReplicationBacklogSnapshotsAndLeaderChanges(t *testing.T) {
 		got, err := c.clients[cLeader].Get(ctx, &pb.GetRequest{Key: "delete-while-b-is-down"})
 		return err == nil && got.GetStatus() == pb.GetStatus_GET_STATUS_HIT
 	})
+	eventuallyReplication(t, ctx, func() bool { return a.nodes[first].Status().SnapshotIndex > 500 })
 	a.start(2)
 	eventuallyReplication(t, ctx, func() bool {
-		return a.nodes[2].Status().SnapshotIndex > 0 && a.nodes[2].Store().Peek("k", 0).LatestRev == revisions[5]
+		return a.nodes[2].Status().SnapshotIndex > 500 && a.nodes[2].Store().Peek("k", 0).LatestRev == revisions[5]
 	})
 	a.stop(first)
 	next := a.leader()

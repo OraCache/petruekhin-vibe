@@ -58,7 +58,7 @@ func (n *Instance) prepareTTLWrite(r request) (request, error) {
 		return r, nil
 	}
 
-	message, err := decodeRequest(r.op, r.data)
+	message, err := decodeRequest(r.op, r.body())
 	if err != nil {
 		return r, err
 	}
@@ -88,19 +88,7 @@ func (n *Instance) prepareTTLWrite(r request) (request, error) {
 		return r, status.Error(codes.Internal, "unexpected TTL write request")
 	}
 
-	if proto.Size(command) > n.cfg.MaxCommandBytes-commandHeader {
-		return r, status.Error(
-			codes.ResourceExhausted,
-			"TTL write exceeds command-size limit",
-		)
-	}
-
-	data, err := proto.Marshal(command)
-	if err != nil {
-		return r, status.Error(codes.Internal, "cannot encode TTL write")
-	}
-
+	r.data, r.framed, err = frameRequest(op, command, n.cfg.MaxCommandBytes)
 	r.op = op
-	r.data = data
-	return r, nil
+	return r, err
 }

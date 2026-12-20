@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -20,7 +21,26 @@ func (n *Node) bootstrapMarker() string {
 	return filepath.Join(filepath.Dir(source), fmt.Sprintf(".bootstrapped-%x", sha256.Sum256([]byte(n.cfg.GroupID))))
 }
 
+func (n *Node) bootstrapWireLimit() int64 {
+	limit := n.cfg.MaxRaftWireBytes
+	if limit == 0 {
+		limit = shardraft.DefaultMaxWireBytes
+	}
+	return limit - warmup.SnapshotEnvelopeReserve
+}
+
 func (n *Node) claimBootstrap() error {
+	// Arena records repeat keys, so a valid JSON seed may not fit its first Raft image.
+	size, err := n.machine.CaptureImage().Size()
+	if err != nil {
+		return err
+	}
+	if limit := n.bootstrapWireLimit(); size > limit {
+		remaining := bootstrapCheckpointBudget(limit)
+		if err := n.machine.CaptureCheckpoint()(context.Background(), &remaining); err != nil {
+			return err
+		}
+	}
 	marker := n.bootstrapMarker()
 	file, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if errors.Is(err, os.ErrExist) {
@@ -49,11 +69,7 @@ func (n *Node) restoreBootstrap() error {
 		return fmt.Errorf("inspect bootstrap marker: %w", err)
 	}
 	cfg := n.cfg
-	wireLimit := cfg.MaxRaftWireBytes
-	if wireLimit == 0 {
-		wireLimit = shardraft.DefaultMaxWireBytes
-	}
-	wireLimit -= warmup.SnapshotEnvelopeReserve
+	wireLimit := n.bootstrapWireLimit()
 	if cfg.BootstrapManifest == "" {
 		if cfg.ShardID != 0 {
 			return fmt.Errorf("a standalone snapshot supports only a single-partition deployment")
@@ -114,7 +130,7 @@ type bootstrapCheckpointBudget int64
 
 func (b *bootstrapCheckpointBudget) Write(data []byte) (int, error) {
 	if int64(len(data)) > int64(*b) {
-		return 0, errors.New("checkpoint with initialized TTL exceeds the Raft wire budget")
+		return 0, errors.New("bootstrap checkpoint exceeds the Raft wire budget")
 	}
 	*b -= bootstrapCheckpointBudget(len(data))
 	return len(data), nil

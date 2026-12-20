@@ -249,6 +249,9 @@ func TestBootstrapExpirationPreservesExistingDeadlinesAndLRU(t *testing.T) {
 	if err := s.Restore(data); err != nil {
 		t.Fatal(err)
 	}
+	if n := s.InitializeBootstrapExpiration(-1); n != 0 {
+		t.Fatal("invalid bootstrap deadline changed the store")
+	}
 	s.InitializeBootstrapExpiration(1000)
 	data, err = s.Checkpoint()
 	if err != nil {

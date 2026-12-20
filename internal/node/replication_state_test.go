@@ -216,6 +216,13 @@ func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
 	if _, err := b.InstallSnapshot(req); err != nil {
 		t.Fatal(err)
 	}
+	// A restored import must still fence reads and accept the original checksum.
+	if err := b.Restore(imageOf(t, b)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.GetBorrowed(ctx, &pb.GetRequest{Key: "gone"}); status.Code(err) != codes.Unavailable || !b.CheckpointBlocked() {
+		t.Fatalf("read during import: %v", err)
+	}
 	req.Phase, req.Offset, req.Data = rpb.SnapshotPhase_SNAPSHOT_PHASE_COMMIT, uint64(data.Len()), nil
 	if _, err := b.InstallSnapshot(req); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("accepted a snapshot without checksum: %v", err)
@@ -244,6 +251,18 @@ func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
 	b = replicationMachineWithStore(t, false, 10, replicaCfg)
 	if err := b.Restore(checkpoint); err != nil {
 		t.Fatalf("restore replica's own checkpoint after import: %v", err)
+	}
+	// Both regions can restore their local images before the sender confirms the cut.
+	if err := b.Restore(imageOf(t, b)); err != nil {
+		t.Fatalf("restore over-budget replica image: %v", err)
+	}
+	image := imageOf(t, a)
+	a = replicationMachine(t, true, 2)
+	if err := a.Restore(image); err != nil {
+		t.Fatal(err)
+	}
+	if !a.readPaused["b"].Load() || a.outboxPending["b"].Load() != 5 {
+		t.Fatal("resync did not restore the read pause and pending mutations")
 	}
 	if _, err := a.ConfirmSnapshot(&rpb.ConfirmSnapshotRequest{TargetRegion: "b", Point: point}); err != nil {
 		t.Fatal(err)

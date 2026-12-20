@@ -23,23 +23,80 @@ func (m snapshotTestMachine) CaptureCheckpoint() func(context.Context, io.Writer
 }
 
 func TestCheckpointRetainsLogTail(t *testing.T) {
-	n := Instance{storage: raft.NewMemoryStorage()}
-	entries := make([]raftpb.Entry, 501)
-	for i := range entries {
-		entries[i] = raftpb.Entry{Index: uint64(i + 1), Term: 1}
-	}
-	if err := n.storage.Append(entries); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct{ index, first uint64 }{{500, 1}, {501, 2}} {
-		if err := n.finishCheckpoint(checkpointResult{index: tc.index}); err != nil {
+	for _, stream := range []bool{false, true} {
+		n := Instance{storage: raft.NewMemoryStorage(), workerCtx: t.Context(),
+			cfg:   Config{MaxWireBytes: DefaultMaxWireBytes, SnapshotEntries: 1},
+			cache: snapshotTestMachine{encode: func(context.Context, io.Writer) error { return nil }}}
+		if stream {
+			n.cache = &fakeMachine{}
+		}
+		entries := make([]raftpb.Entry, 501)
+		for i := range entries {
+			entries[i] = raftpb.Entry{Index: uint64(i + 1), Term: 1}
+		}
+		if err := n.storage.Append(entries); err != nil {
 			t.Fatal(err)
 		}
-		first, _ := n.storage.FirstIndex()
-		snap, _ := n.storage.Snapshot()
-		if first != tc.first || snap.Metadata.Index != tc.index {
-			t.Fatalf("checkpoint %d: first=%d snapshot=%d", tc.index, first, snap.Metadata.Index)
+		for _, tc := range []struct{ index, first uint64 }{{500, 1}, {501, 2}} {
+			n.applied = tc.index
+			if err := n.maybeCheckpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if n.checkpointDone != nil {
+				if err := n.finishCheckpoint(<-n.checkpointDone); err != nil {
+					t.Fatal(err)
+				}
+				n.checkpointDone = nil
+			}
+
+			first, _ := n.storage.FirstIndex()
+			snap, _ := n.storage.Snapshot()
+			if (n.image != nil) != stream || first != tc.first || snap.Metadata.Index != tc.index {
+				t.Fatalf("stream=%v checkpoint %d: first=%d snapshot=%d", stream, tc.index, first, snap.Metadata.Index)
+			}
 		}
+	}
+}
+
+type warmImageMachine struct {
+	*fakeMachine
+	blocked bool
+}
+
+func (m *warmImageMachine) CheckpointBlocked() bool { return m.blocked }
+
+func TestBootstrapImageWaitsForWarmupAndCarriesIdempotency(t *testing.T) {
+	machine := &warmImageMachine{&fakeMachine{}, true}
+	n := Instance{storage: raft.NewMemoryStorage(), cache: machine, applied: 1, configIndex: 1,
+		cfg:   Config{MaxWireBytes: DefaultMaxWireBytes, SnapshotEntries: 1000, SnapshotOnBootstrap: true, IdempotencyPolicy: "policy"},
+		peers: map[uint64]Peer{}, removed: map[uint64]bool{}, operations: map[string]membershipRecord{}, idempotencyEnabled: true, idempotencyClock: 7}
+	if err := n.storage.Append([]raftpb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.maybeCheckpoint(); err != nil || n.image != nil {
+		t.Fatalf("blocked bootstrap: %v", err)
+	}
+	machine.blocked = false
+	if err := n.maybeCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := n.storage.Snapshot()
+	if first, _ := n.storage.FirstIndex(); first != 2 || snap.Metadata.Index != 1 {
+		t.Fatalf("bootstrap first=%d snapshot=%d", first, snap.Metadata.Index)
+	}
+	meta, _, err := parseSnapshot(snap.Data)
+	if err != nil || meta.Image == nil || meta.Version != 2 || meta.IdempotencyPolicy != "policy" || meta.IdempotencyClock != 7 {
+		t.Fatalf("metadata: %+v %v", meta, err)
+	}
+	n.staged = &stagedSnapshot{msg: raftpb.Message{Snapshot: &snap}, id: meta.Image.ID, image: n.image.image}
+	n.cfg.IdempotencyPolicy = "other"
+	if err := n.restoreSnapshot(&snap); err == nil || machine.installs() != 0 {
+		t.Fatal("installed incompatible policy")
+	}
+	n.cfg.IdempotencyPolicy = "policy"
+	n.idempotencyEnabled, n.idempotencyClock = false, 0
+	if err := n.restoreSnapshot(&snap); err != nil || !n.idempotencyEnabled || n.idempotencyClock != 7 {
+		t.Fatalf("restore: %v clock=%d", err, n.idempotencyClock)
 	}
 }
 

@@ -484,19 +484,19 @@ func TestIdempotentGroupGatesMixedVersionsAndMembership(t *testing.T) {
 		t.Fatalf("enabled group accepted incompatible learner: %v", err)
 	}
 
-	// Get a Format 3 checkpoint in the leader before joining a compatible learner.
+	// Compact past the retained tail so the learner cannot replay from index 1.
 	original, err := gateway.Put(cluster.ctx, req)
 	if err != nil || original.GetRev() != 2 {
 		t.Fatalf("first protected write: %v, %v", original, err)
 	}
 	applied := member.Status().AppliedIndex
-	for range 4 {
+	for range 500 + 4 {
 		if _, err := gateway.Put(cluster.ctx, req); err != nil {
 			t.Fatal(err)
 		}
 	}
 	waitRaftScenario(t, cluster.ctx, "protected write in snapshot", func() bool {
-		return member.Status().SnapshotIndex >= applied
+		return member.Status().SnapshotIndex >= applied && member.Status().SnapshotIndex > 500
 	})
 	learner := startIdempotencyLearner(t, cluster, member, leader)
 	waitRaftScenario(t, cluster.ctx, "compatible learner restores enabled snapshot", func() bool {

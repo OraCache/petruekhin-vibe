@@ -14,8 +14,8 @@ func TestTouchRetainedOlderVersionPromotesKey(t *testing.T) {
 	if !s.Touch("a", old.Rev) {
 		t.Fatal("touch of a retained older version was rejected")
 	}
-	if got := s.lru.Front().Value.(*entry).key; got != "a" {
-		t.Fatalf("most recently used key = %q, want a", got)
+	if got, _ := s.order.Max(); got.key != "a" {
+		t.Fatalf("most recently used key = %q, want a", got.key)
 	}
 
 	got := s.Peek("a", newest.Rev)
@@ -140,8 +140,8 @@ func TestTouchWithExpirationExtendsAllVersionsAndRestores(t *testing.T) {
 	if got := restored.entries["b"].expiresAt; got != 20_000 {
 		t.Fatalf("unrelated key deadline = %d, want 20000", got)
 	}
-	if got := restored.lru.Front().Value.(*entry).key; got != "a" {
-		t.Fatalf("restored most recently used key = %q, want a", got)
+	if got, _ := restored.order.Max(); got.key != "a" {
+		t.Fatalf("restored most recently used key = %q, want a", got.key)
 	}
 	checkInvariants(t, restored)
 }

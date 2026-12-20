@@ -5,7 +5,7 @@ import "fmt"
 // PutReplicated applies a source-assigned version. The source sends evictions
 // separately, because its LRU also accounts for reads.
 func (s *Store) PutReplicated(key string, version Version) error {
-	if key == "" || len(version.Data) > s.cfg.MaxValueBytes {
+	if key == "" || !s.cfg.fitsRecord(key, version.Data) {
 		return fmt.Errorf("store: invalid replicated key or value size")
 	}
 	s.mu.Lock()
@@ -13,21 +13,11 @@ func (s *Store) PutReplicated(key string, version Version) error {
 	if version.Rev <= s.seq {
 		return fmt.Errorf("store: replicated revision %d must follow %d", version.Rev, s.seq)
 	}
-	e := s.entries[key]
-	if e == nil {
-		e = &entry{key: key}
-		e.elem = s.lru.PushFront(e)
-		s.entries[key] = e
-	} else {
-		s.promote(e, 0)
+	first := 0
+	if e := s.entries[key]; e != nil {
+		first = max(0, len(e.versions)+1-s.cfg.MaxVersions)
 	}
-	version.Data = clone(version.Data)
-	e.versions = append(e.versions, version)
-	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
-		e.versions = append([]Version(nil), e.versions[extra:]...)
-	}
-	s.resize(e)
-	s.seq = version.Rev
+	s.appendVersion(key, version, 0, first)
 	return nil
 }
 
@@ -37,7 +27,7 @@ func (s *Store) Versions(key string) []Version {
 	var out []Version
 	if e := s.entries[key]; e != nil {
 		for _, v := range e.versions {
-			out = append(out, Version{Rev: v.Rev, Data: clone(v.Data)})
+			out = append(out, Version{Rev: v.Rev, Data: clone(v.ref.data())})
 		}
 	}
 	return out
@@ -48,13 +38,11 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 		return fmt.Errorf("store: invalid replacement key or version count")
 	}
 	var prev uint64
-	e := &entry{key: key}
 	for _, v := range versions {
-		if v.Rev <= prev || len(v.Data) > s.cfg.MaxValueBytes {
+		if v.Rev <= prev || !s.cfg.fitsRecord(key, v.Data) {
 			return fmt.Errorf("store: invalid replacement version")
 		}
 		prev = v.Rev
-		e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -62,11 +50,16 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 		s.remove(old)
 	}
 	if len(versions) == 0 {
+		s.reclaim()
 		return nil
 	}
-	e.elem = s.lru.PushFront(e)
-	s.entries[key] = e
+	e := &entry{key: key}
+	for _, v := range versions {
+		e.versions = append(e.versions, stored{Rev: v.Rev, ref: s.arena.add(key, v.Rev, v.Data)})
+	}
+	s.insert(e)
 	s.resize(e)
+	s.reclaim()
 	if prev > s.seq {
 		s.seq = prev
 	}

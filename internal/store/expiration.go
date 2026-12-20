@@ -37,7 +37,7 @@ func (e *entry) without(target *entry) *entry {
 	if e == target {
 		return joinDeadlines(e.older, e.newer)
 	}
-	if target.recency < e.recency {
+	if target.rec < e.rec {
 		e.older = e.older.without(target)
 	} else {
 		e.newer = e.newer.without(target)
@@ -45,30 +45,13 @@ func (e *entry) without(target *entry) *entry {
 	return e.refresh()
 }
 
-func (s *Store) indexDeadline(e *entry) {
+func (s *state) indexDeadline(e *entry) {
 	if e.expiresAt <= 0 {
 		return
 	}
-	s.clock++
-	e.recency, e.priority = s.clock, rand.Uint64()
+	e.priority = rand.Uint64()
 	e.older, e.newer, e.minDeadline = nil, nil, e.expiresAt
 	s.deadlines = joinDeadlines(s.deadlines, e)
-}
-
-func (s *Store) rebuildDeadlines() {
-	s.deadlines, s.clock = nil, 0
-	for el := s.lru.Back(); el != nil; el = el.Prev() {
-		s.indexDeadline(el.Value.(*entry))
-	}
-}
-
-func (s *Store) promote(e *entry, deadline int64) {
-	if e.expiresAt > 0 {
-		s.deadlines = s.deadlines.without(e)
-	}
-	e.expiresAt = max(e.expiresAt, deadline)
-	s.lru.MoveToFront(e.elem)
-	s.indexDeadline(e)
 }
 
 func (e *entry) expired(cutoff int64, limit int, keys []string) []string {
@@ -118,5 +101,6 @@ func (s *Store) ExpireWithAdmission(cutoff int64, limit int, admit func([]string
 	for _, key := range expired {
 		s.remove(s.entries[key])
 	}
+	s.reclaim()
 	return expired, nil
 }

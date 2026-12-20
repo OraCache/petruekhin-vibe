@@ -53,7 +53,11 @@ func TestExpireLRUAfterRenewalAndRestore(t *testing.T) {
 	if err := restored.Restore(data); err != nil {
 		t.Fatal(err)
 	}
-	for _, st := range []*Store{s, restored} {
+	fromImage := newStore(t, Config{})
+	if err := installImage(t, fromImage, imageBytes(t, s.CaptureImage())); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []*Store{s, restored, fromImage} {
 		check := func(at int64, limit int, want ...string) {
 			got, err := st.Expire(at, limit)
 			if err != nil || !slices.Equal(got, want) {

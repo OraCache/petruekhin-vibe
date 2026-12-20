@@ -34,6 +34,7 @@ import (
 type StateMachine struct {
 	s                  *store.Store
 	replication        *replication.State
+	imageIdentity      *replication.State // immutable validation base for transport goroutines
 	outboxPending      map[string]*atomic.Uint64
 	readPaused         map[string]*atomic.Bool
 	readChanged        chan struct{}
@@ -59,20 +60,30 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 		paused[target] = new(atomic.Bool)
 		paused[target].Store(replication.ReadPaused(target))
 	}
-	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
+	return &StateMachine{s: s, replication: replication, imageIdentity: replication.Empty(),
+		outboxPending: pending, readPaused: paused,
 		readChanged: make(chan struct{}, 1),
 		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes),
 		reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	return m.get(r, m.s.Peek)
+}
+
+// GetBorrowed returns immutable arena data for the node's gRPC encoder only.
+func (m *StateMachine) GetBorrowed(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	return m.get(r, m.s.PeekBorrowed)
+}
+
+func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.GetResult) (*pb.GetResponse, error) {
 	if m.importing != nil {
 		return nil, status.Error(codes.Unavailable, "replica is installing a replication snapshot")
 	}
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
-	res := m.s.Peek(r.Key, r.Rev)
+	res := peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
 		m.reads.Record(r.Key, res.Version.Rev)
@@ -160,12 +171,20 @@ type stateCheckpoint struct {
 	Replication json.RawMessage              `json:",omitempty"`
 	Idempotency map[string]idempotencyRecord `json:",omitempty"`
 	Import      *snapshotImport
+
+	// Prepared before installing either kind of Store checkpoint.
+	restored         *replication.State
+	idempotencyBytes int64
 }
 
 // CaptureCheckpoint freezes the store, outbox and replay results at the same
 // committed index. The Raft worker serializes the frozen state off the owner loop.
 func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) error {
-	encodeStore := m.s.CaptureCheckpoint()
+	return m.captureCheckpoint(m.s.CaptureCheckpoint())
+}
+
+// A nil Store encoder captures only the metadata that precedes an arena image.
+func (m *StateMachine) captureCheckpoint(encodeStore func(context.Context, io.Writer) error) func(context.Context, io.Writer) error {
 	hasReplication := m.replication.Configured()
 	if !hasReplication && len(m.idempotency) == 0 {
 		return encodeStore
@@ -176,9 +195,12 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 	}
 	// Response bytes are immutable after apply. Only the map can change.
 	records := maps.Clone(m.idempotency)
-	header := `{"Format":2,"Store":`
+	header := `{"Format":2`
 	if len(records) != 0 {
-		header = `{"Format":3,"Store":`
+		header = `{"Format":3`
+	}
+	if encodeStore != nil {
+		header += `,"Store":`
 	}
 	var importing *snapshotImport
 	if m.importing != nil {
@@ -190,8 +212,10 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 		if _, err := io.WriteString(w, header); err != nil {
 			return err
 		}
-		if err := encodeStore(ctx, w); err != nil {
-			return err
+		if encodeStore != nil {
+			if err := encodeStore(ctx, w); err != nil {
+				return err
+			}
 		}
 		if replica != nil {
 			data, err := replica.Checkpoint()
@@ -237,6 +261,9 @@ func (m *StateMachine) Checkpoint() ([]byte, error) {
 }
 
 func (m *StateMachine) Restore(data []byte) error {
+	if bytes.HasPrefix(data, []byte(stateImageMagic)) {
+		return m.restoreInline(data)
+	}
 	var c stateCheckpoint
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
@@ -253,17 +280,34 @@ func (m *StateMachine) Restore(data []byte) error {
 	if len(c.Store) == 0 || c.Format < 1 || c.Format > 3 {
 		return fmt.Errorf("node: invalid checkpoint format %d", c.Format)
 	}
-	restored := m.replication
+	if err := c.prepare(m.replication, m.snapshotLimit); err != nil {
+		return err
+	}
+	var err error
+	if c.restored.Config().SourceRegion != "" {
+		err = m.s.RestoreReplica(c.Store)
+	} else {
+		err = m.s.Restore(c.Store)
+	}
+	if err != nil {
+		return err
+	}
+	m.installMetadata(&c)
+	return nil
+}
+
+func (c *stateCheckpoint) prepare(base *replication.State, snapshotLimit uint64) error {
+	restored := base
 	if len(c.Replication) != 0 {
 		var err error
-		restored, err = m.replication.Restored(c.Replication)
+		restored, err = base.Restored(c.Replication)
 		if err != nil {
 			return err
 		}
-	} else if c.Format != 1 && m.replication.Configured() {
+	} else if c.Format != 1 && base.Configured() {
 		return errors.New("node: missing replication checkpoint")
-	} else if c.Format == 1 && m.replication.Configured() {
-		restored = m.replication.Empty()
+	} else if c.Format == 1 && base.Configured() {
+		restored = base.Empty()
 	}
 	var bytes int64
 	for id, record := range c.Idempotency {
@@ -274,27 +318,22 @@ func (m *StateMachine) Restore(data []byte) error {
 	}
 	if c.Import != nil {
 		point := &rpb.ResyncPoint{Generation: c.Import.Generation, Position: c.Import.Position}
-		if restored.Config().SourceRegion == "" || uint64(len(c.Import.Data)) > m.snapshotLimit || restored.CheckSnapshotPoint(point) != nil {
+		if restored.Config().SourceRegion == "" || uint64(len(c.Import.Data)) > snapshotLimit || restored.CheckSnapshotPoint(point) != nil {
 			return fmt.Errorf("node: invalid in-progress replication snapshot")
 		}
 	}
-	var err error
-	if restored.Config().SourceRegion != "" {
-		err = m.s.RestoreReplica(c.Store)
-	} else {
-		err = m.s.Restore(c.Store)
-	}
-	if err != nil {
-		return err
-	}
-	m.idempotency, m.idempotencyBytes = c.Idempotency, bytes
-	m.replication = restored
+	c.restored, c.idempotencyBytes = restored, bytes
+	return nil
+}
+
+func (m *StateMachine) installMetadata(c *stateCheckpoint) {
+	m.idempotency, m.idempotencyBytes = c.Idempotency, c.idempotencyBytes
+	m.replication = c.restored
 	m.importing = c.Import
 	m.snapshotMu.Lock()
 	clear(m.snapshots)
 	m.snapshotMu.Unlock()
 	m.updateOutboxMetrics()
-	return nil
 }
 
 var errEmptyKey = status.Error(codes.InvalidArgument, "key must not be empty")
