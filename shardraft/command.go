@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
-	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -21,11 +20,9 @@ const (
 	opDelete
 	opBatchGet
 	opBatchPut
-	opReadOutbox
-	opAckOutbox
-	opReplicate
-	opBucketQuery
-	opBucketCommand
+	// 6–8 belonged to the retired per-shard replication log.
+	opBucketQuery   operation = 9
+	opBucketCommand operation = 10
 )
 
 // A versioned 18-byte header precedes the unmodified protobuf request:
@@ -50,7 +47,7 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 		return 0, id, nil, fmt.Errorf("invalid command header")
 	}
 	op := operation(data[1])
-	if op != opPut && op != opDelete && op != opBatchPut && op != opAckOutbox && op != opReplicate && op != opBucketCommand {
+	if op != opPut && op != opDelete && op != opBatchPut && op != opBucketCommand {
 		return 0, id, nil, fmt.Errorf("invalid replicated operation %d", op)
 	}
 	copy(id[:], data[2:commandHeader])
@@ -73,12 +70,6 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &pb.BatchGetRequest{}
 	case opBatchPut:
 		message = &pb.BatchPutRequest{}
-	case opReadOutbox:
-		message = &rpb.ReadOutboxRequest{}
-	case opAckOutbox:
-		message = &rpb.AckOutboxRequest{}
-	case opReplicate:
-		message = &rpb.ReplicateRequest{}
 	case opBucketQuery:
 		message = &spb.Query{}
 	case opBucketCommand:
@@ -107,22 +98,6 @@ func validateRequest(message proto.Message) error {
 	case *spb.Command:
 		if r.Request == nil {
 			return status.Error(codes.InvalidArgument, "empty bucket command")
-		}
-	case *rpb.ReadOutboxRequest:
-	case *rpb.AckOutboxRequest:
-		if r.Id == 0 {
-			return bad()
-		}
-	case *rpb.ReplicateRequest:
-		if r.SourceRegion == "" || r.TargetRegion == "" || r.StreamId == "" || r.Entry.GetId() == 0 || r.Entry.GetKey() == "" {
-			return bad()
-		}
-		var prev uint64
-		for _, v := range r.Entry.Versions {
-			if v == nil || v.Rev <= prev {
-				return bad()
-			}
-			prev = v.Rev
 		}
 	case *pb.GetRequest:
 		if r.Key == "" {
@@ -181,21 +156,6 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 			return sm.ApplyBucket(r)
 		}
 		return nil, status.Error(codes.FailedPrecondition, "sharding is not configured")
-	case *rpb.ReadOutboxRequest:
-		if sm, ok := n.cache.(ReplicationStateMachine); ok {
-			return sm.ReadOutbox()
-		}
-		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
-	case *rpb.AckOutboxRequest:
-		if sm, ok := n.cache.(ReplicationStateMachine); ok {
-			return sm.AckOutbox(r)
-		}
-		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
-	case *rpb.ReplicateRequest:
-		if sm, ok := n.cache.(ReplicationStateMachine); ok {
-			return sm.Replicate(r)
-		}
-		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *pb.GetRequest:
 		return n.cache.Get(ctx, r)
 	case *pb.PutRequest:

@@ -64,8 +64,7 @@ func TestApplyReplicaBatchPreservesRevisions(t *testing.T) {
 	if got := s.Peek("k", 12); got.LatestRev != 40 || string(got.Version.Data) != "one" {
 		t.Fatal(got)
 	}
-	versions := s.Versions("k")
-	versions[0].Data[0] = 'x'
+	batch[0].Version.Data[0] = 'x'
 	if string(s.Peek("k", 12).Version.Data) != "one" {
 		t.Fatal("shared bytes")
 	}

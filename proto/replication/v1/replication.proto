@@ -10,25 +10,14 @@ service ReplicationService {
   rpc Replicate(ReplicateRequest) returns (ReplicateResponse);
 }
 
-message Version {
-  uint64 rev = 1;
-  bytes data = 2;
-}
-
-message Entry {
-  uint64 id = 1;
-  string key = 2;
-  // Complete current retained version set. Empty means delete the key.
-  repeated Version versions = 3;
-}
-
 message ReplicateRequest {
   string source_region = 1;
   string target_region = 2;
   uint32 shard_id = 3;
   // Fixed source Raft GroupID, not the current leader or term.
   string stream_id = 4;
-  Entry entry = 5;
+  reserved 5; // Legacy whole-key replication.
+  reserved "entry";
   // The bucket stream follows the key across group changes in either region.
   sharding.v1.EventBatch batch = 6;
   sharding.v1.Route destination = 7;
@@ -37,13 +26,3 @@ message ReplicateRequest {
 message ReplicateResponse {
   uint64 applied_id = 1;
 }
-
-// Local Instance API; these methods are not exposed as network RPCs.
-message ReadOutboxRequest {}
-message ReadOutboxResponse {
-  Entry entry = 1;
-}
-message AckOutboxRequest {
-  uint64 id = 1;
-}
-message AckOutboxResponse {}

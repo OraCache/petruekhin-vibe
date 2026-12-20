@@ -94,38 +94,15 @@ func (r *Router) Region() string { return r.region }
 // и изменение числа партиций отклоняются; при ошибке предыдущий snapshot
 // сохраняется.
 func (r *Router) Apply(cfg *cpconfig.Config) error {
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-	if _, ok := cfg.RegionByID(r.region); !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownRegion, r.region)
-	}
-	next, err := buildSnapshot(r.region, cfg)
-	if err != nil {
-		return err
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	old := r.cur.Load()
-	if old != nil {
-		if cfg.Revision <= old.revision {
-			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.revision, cfg.Revision)
-		}
-		if cfg.PartitionCount != old.partitionCount {
-			return fmt.Errorf("%w: have %d, got %d", ErrPartitionCountChanged, old.partitionCount, cfg.PartitionCount)
-		}
-	}
-	r.cur.Store(next)
-	return nil
+	return r.apply(cfg, nil, false)
 }
 
 // ApplyView применяет live-view с тем же revision, что и текущая конфигурация.
 // Это позволяет обновлять liveness и лидеров без изменения revision топологии.
 // Более старая revision и изменение числа партиций отклоняются.
-func (r *Router) ApplyView(cfg *cpconfig.Config) error { return r.applyView(cfg, nil) }
+func (r *Router) ApplyView(cfg *cpconfig.Config) error { return r.apply(cfg, nil, true) }
 
-func (r *Router) applyView(cfg *cpconfig.Config, top *spb.Topology) error {
+func (r *Router) apply(cfg *cpconfig.Config, top *spb.Topology, live bool) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -135,7 +112,7 @@ func (r *Router) applyView(cfg *cpconfig.Config, top *spb.Topology) error {
 	if err := cfg.ValidateTopology(top); err != nil {
 		return err
 	}
-	next, err := buildSnapshotMode(r.region, cfg, true)
+	next, err := buildSnapshot(r.region, cfg, live)
 	if err != nil {
 		return err
 	}
@@ -144,17 +121,19 @@ func (r *Router) applyView(cfg *cpconfig.Config, top *spb.Topology) error {
 	defer r.mu.Unlock()
 	old := r.cur.Load()
 	if old != nil {
-		if top.GetRevision() < old.topology.GetRevision() {
+		if live && top.GetRevision() < old.topology.GetRevision() {
 			return fmt.Errorf("%w: bucket map went backwards", ErrStaleRevision)
 		}
-		if cfg.Revision < old.revision {
+		if cfg.Revision < old.revision || !live && cfg.Revision == old.revision {
 			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.revision, cfg.Revision)
 		}
 		if cfg.PartitionCount != old.partitionCount {
 			return fmt.Errorf("%w: have %d, got %d", ErrPartitionCountChanged, old.partitionCount, cfg.PartitionCount)
 		}
-		keepLeaderObservations(old.local, next.local)
-		keepLeaderObservations(old.write, next.write)
+		if live {
+			keepLeaderObservations(old.local, next.local)
+			keepLeaderObservations(old.write, next.write)
+		}
 	}
 	next.topology = top
 	next.dropRetiredRoutes()
@@ -185,11 +164,7 @@ func (s *snapshot) dropRetiredRoutes() {
 	}
 }
 
-func buildSnapshot(localRegion string, cfg *cpconfig.Config) (*snapshot, error) {
-	return buildSnapshotMode(localRegion, cfg, false)
-}
-
-func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool) (*snapshot, error) {
+func buildSnapshot(localRegion string, cfg *cpconfig.Config, live bool) (*snapshot, error) {
 	masterRegion := cfg.MasterRegion()
 	if masterRegion == "" {
 		return nil, fmt.Errorf("%w: config has no master region", ErrUnknownRegion)
@@ -372,6 +347,7 @@ func (r *Router) Partition(key string) (uint32, error) {
 func (r *Router) owner(key string, write bool) (uint32, *spb.Route, error) {
 	return r.cur.Load().owner(r.region, key, write)
 }
+
 func (cur *snapshot) owner(region, key string, write bool) (uint32, *spb.Route, error) {
 	if cur == nil {
 		return 0, nil, ErrNoConfig
@@ -400,9 +376,6 @@ func (r *Router) GetLeader(partitionID uint32) (Leader, error) {
 // GetLeaderForKey хэширует ключ и выбирает локального GET-лидера региона.
 func (r *Router) GetLeaderForKey(key string) (Leader, error) {
 	cur := r.cur.Load()
-	if cur == nil {
-		return Leader{}, ErrNoConfig
-	}
 	p, _, err := cur.owner(r.region, key, false)
 	if err != nil {
 		return Leader{}, err
@@ -423,9 +396,6 @@ func (r *Router) WriteLeader(partitionID uint32) (Leader, error) {
 // WriteLeaderForKey хэширует ключ и выбирает PUT-лидера master-региона.
 func (r *Router) WriteLeaderForKey(key string) (Leader, error) {
 	cur := r.cur.Load()
-	if cur == nil {
-		return Leader{}, ErrNoConfig
-	}
 	p, _, err := cur.owner(r.region, key, true)
 	if err != nil {
 		return Leader{}, err

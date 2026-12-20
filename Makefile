@@ -125,19 +125,22 @@ define demo-wait-route
 	echo "No $(1) $(2) route at $$url; check: $(DEMO) logs --tail=50 $(1) cp-api" >&2; exit 1
 endef
 
+DEMO_NODES_A := a-1 a-2 a-3 a-s1-1 a-s1-2 a-s1-3
+DEMO_NODES_B := b-1 b-2 b-3 b-s1-1 b-s1-2 b-s1-3
+
 demo-up-a: demo-build
-	$(DEMO) up -d --no-build --no-recreate api-gateway a-1 a-2 a-3 a-s1-1 a-s1-2 a-s1-3 prometheus grafana
+	$(DEMO) up -d --no-build --no-recreate api-gateway $(DEMO_NODES_A) prometheus grafana
 	$(call demo-wait-route,api-gateway,write,.write_routes["0"].NodeID // "" | length > 0)
 
 demo-up-b:
-	$(DEMO) up -d --no-build --no-recreate b-1 b-2 b-3 b-s1-1 b-s1-2 b-s1-3 api-gateway-b
+	$(DEMO) up -d --no-build --no-recreate $(DEMO_NODES_B) api-gateway-b
 	$(call demo-wait-route,api-gateway-b,local read,.read_routes["0"].Region == "region-b" and (.read_routes["0"].NodeID // "" | length > 0))
 
 demo-up-learner:
 	$(DEMO) --profile learner up -d --no-build --no-recreate a-4
 
 demo-stop-node:
-	$(if $(and $(filter 1,$(words $(ID))),$(filter a-1 a-2 a-3 a-4 b-1 b-2 b-3,$(ID))),,$(error ID must be a storage node ID))
+	$(if $(and $(filter 1,$(words $(ID))),$(filter $(DEMO_NODES_A) $(DEMO_NODES_B) a-4,$(ID))),,$(error ID must be a storage node ID))
 	$(DEMO) --profile learner stop $(ID)
 
 demo-down:

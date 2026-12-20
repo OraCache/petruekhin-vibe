@@ -106,6 +106,11 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 	if cache == nil || transport == nil {
 		return nil, fmt.Errorf("cache and transport are required")
 	}
+	if sm, ok := cache.(interface{ ValidateCheckpointBudget(int64) error }); ok {
+		if err := sm.ValidateCheckpointBudget(cfg.MaxWireBytes - wireOverhead - membershipReserve); err != nil {
+			return nil, fmt.Errorf("MaxWireBytes=%d too small: %w", cfg.MaxWireBytes, err)
+		}
+	}
 	storage := raft.NewMemoryStorage()
 	raw, err := raft.NewRawNode(&raft.Config{
 		ID: cfg.PeerID, Storage: storage,
@@ -128,7 +133,7 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		membershipEvents: make(chan struct{}, 1),
 	}
 	if sm, ok := cache.(ConfiguredStateMachine); ok {
-		n.wireGroup = fmt.Sprintf("%s/fsm/%x", cfg.GroupID, sha256.Sum256([]byte(sm.RaftConfig())))
+		n.wireGroup = fmt.Sprintf("%s/fsm/%x/%d", cfg.GroupID, sha256.Sum256([]byte(sm.RaftConfig())), cfg.MaxWireBytes)
 	}
 	initial := make([]raft.Peer, 0, len(cfg.Peers))
 	for _, p := range cfg.Peers {
@@ -379,7 +384,7 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: unavailable("member is joining, a learner, or removed")}
 		return
 	}
-	read := r.op == opGet || r.op == opBatchGet || r.op == opReadOutbox || r.op == opBucketQuery
+	read := r.op == opGet || r.op == opBatchGet || r.op == opBucketQuery
 	if (r.op == opGet || r.op == opBatchGet) && n.cfg.ReadMode == Local {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}

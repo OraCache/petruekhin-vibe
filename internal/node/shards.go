@@ -143,7 +143,7 @@ func (s *bucketSource) Next(ctx context.Context) (*rpb.ReplicateRequest, []strin
 func (n *Node) Replicate(ctx context.Context, r *rpb.ReplicateRequest) (*rpb.ReplicateResponse, error) {
 	src := n.cfg.Replication
 	events := r.Batch.GetEvents()
-	if r.SourceRegion != src.SourceRegion || r.TargetRegion != n.cfg.Region || r.StreamId == "" || len(events) == 0 || r.Entry != nil {
+	if r.SourceRegion != src.SourceRegion || r.TargetRegion != n.cfg.Region || r.StreamId == "" || len(events) == 0 {
 		return nil, status.Error(codes.FailedPrecondition, "invalid replication source or event")
 	}
 	// The sender may already own the bucket in a different logical shard.

@@ -5,18 +5,6 @@ import (
 	"slices"
 )
 
-func (s *Store) Versions(key string) []Version {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []Version
-	if e := s.entries[key]; e != nil {
-		for _, v := range e.versions {
-			out = append(out, Version{Rev: v.Rev, Data: clone(v.Data)})
-		}
-	}
-	return out
-}
-
 // ReplicaChange contains the result assigned by the writer, including how
 // many versions survived a Put. Delete with revision zero removes the key.
 type ReplicaChange struct {

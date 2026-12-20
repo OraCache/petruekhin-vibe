@@ -161,22 +161,23 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 }
 
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	return s.PutPlanned(key, data, expectedRev, 0, nil)
+	return s.PutPlanned(key, data, expectedRev, nil)
 }
 
-// Revision includes revisions whose values have already been deleted or evicted.
-func (s *Store) Revision() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.seq
+// PutPlan describes a write before it commits. Evicted keys are in LRU order.
+// OnImport lists additional evictions if the staged bucket is activated later.
+type PutPlan struct {
+	Rev      uint64
+	Retained int
+	Evicted  []string
+	OnImport []string
 }
 
-// PutPlanned supplies the current write effects and, separately, any keys
-// that a later import would evict. Only the current effects apply here.
-// Under the lock, admit receives the current victims in LRU order followed
-// by the written key. A refusal leaves values, revision and LRU unchanged.
-func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, floor uint64, admit func(keys []string, retained int, onImport []string) error) (PutResult, error) {
-	if len(data) > s.cfg.MaxValueBytes {
+// PutPlanned calls admit under the lock. The callback must treat the plan as
+// read-only. A refusal leaves values, revision and LRU unchanged.
+func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, admit func(PutPlan) error) (PutResult, error) {
+	// Even a single version must fit. A long key must not bypass MaxBytes.
+	if len(data) > s.cfg.MaxValueBytes || int64(keyOverhead+len(key)+versionOverhead+len(data)) > s.cfg.MaxBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
 
@@ -191,55 +192,65 @@ func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, floor u
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
 	}
-	if max(s.seq, floor) == math.MaxUint64 {
+	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-	rev := max(s.seq, floor) + 1
-	next := &entry{key: key}
+	rev := s.seq + 1
+	v := Version{Rev: rev, Data: clone(data)}
+	next := &entry{key: key, size: int64(versionOverhead + len(v.Data))}
 	used := s.used
-	if e != nil {
-		next.versions = append(next.versions, e.versions...)
+	var retained []Version
+	if e == nil {
+		next.size += int64(keyOverhead + len(key))
+	} else {
+		retained = e.versions
+		next.size += e.size
 		used -= e.size
 	}
-	next.versions = append(next.versions, Version{Rev: rev, Data: clone(data)})
-	if extra := len(next.versions) - s.cfg.MaxVersions; extra > 0 {
-		next.versions = append([]Version(nil), next.versions[extra:]...)
+	// Reuse the old sizes and copy the retained versions only once, after
+	// both the version limit and memory pressure have been accounted for.
+	dropOldest := func() {
+		next.size -= int64(versionOverhead + len(retained[0].Data))
+		retained = retained[1:]
 	}
-	used += next.computeSize()
-	var victims []*entry
+	if len(retained) == s.cfg.MaxVersions {
+		dropOldest()
+	}
+	var victims []string
 	oldest := s.lru.Back()
-	for ; used > s.cfg.MaxBytes && oldest != nil; oldest = oldest.Prev() {
+	for ; used+next.size > s.cfg.MaxBytes && oldest != nil; oldest = oldest.Prev() {
 		victim := oldest.Value.(*entry)
 		if victim == e {
 			continue
 		}
-		victims = append(victims, victim)
+		victims = append(victims, victim.key)
 		used -= victim.size
 	}
-	for used > s.cfg.MaxBytes && len(next.versions) > 1 {
-		used -= int64(versionOverhead + len(next.versions[0].Data))
-		next.versions = append([]Version(nil), next.versions[1:]...)
+	for used+next.size > s.cfg.MaxBytes && len(retained) > 0 {
+		dropOldest()
 	}
 	if admit != nil {
-		keys := make([]string, 0, len(victims)+1)
-		for _, victim := range victims {
-			keys = append(keys, victim.key)
+		plan := PutPlan{
+			Rev: rev, Retained: len(retained) + 1, Evicted: victims,
+			OnImport: s.importVictims(used+next.size, oldest, lruChange{old: e, newest: key}),
 		}
-		onImport := s.importVictims(used, oldest, lruChange{old: e, newest: key})
-		if err := admit(append(keys, key), len(next.versions), onImport); err != nil {
+		if err := admit(plan); err != nil {
 			return PutResult{}, err
 		}
 	}
 
 	for _, victim := range victims {
-		s.remove(victim)
+		s.remove(s.entries[victim])
 	}
 	if e != nil {
 		s.remove(e)
 	}
+	next.versions = make([]Version, len(retained)+1)
+	copy(next.versions, retained)
+	next.versions[len(retained)] = v
 	next.elem = s.lru.PushFront(next)
 	s.entries[key] = next
-	s.resize(next)
+	s.used += next.size
 	s.seq = rev
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
