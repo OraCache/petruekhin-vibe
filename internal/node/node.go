@@ -209,6 +209,7 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// Direct GET borrows arena bytes until gRPC marshals them; interceptors must not mutate or retain responses.
 	interceptors := []grpc.UnaryServerInterceptor{cpmetrics.CacheRPCInterceptor(metrics.Prometheus())}
 	if n.agent != nil {
 		interceptors = append(interceptors, n.requireMasterForWrites)

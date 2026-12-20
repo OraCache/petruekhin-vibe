@@ -70,7 +70,7 @@ func StoreConfig(c store.Config) *spb.StoreConfig {
 // after an election, including while a bucket transfer waits for evictions.
 func (m *machine) RaftConfig() string {
 	c := m.data.Config()
-	return fmt.Sprintf("sharding/v3 %q %q %q %q %q %d %d %d %d",
+	return fmt.Sprintf("sharding/v4 %q %q %q %q %q %d %d %d %d",
 		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit)
 }
 
@@ -127,9 +127,37 @@ func (m *machine) lookup(id uint32, r *spb.Route) (*bucket, error) {
 
 // Direct node RPCs and batch entries are fenced by the same live slots.
 func (m *machine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
-	out, err := m.ReadBucket(&spb.Query{Route: m.local(r.GetKey()), Request: &spb.Query_Get{Get: r}})
-	return out.GetGet(), err
+	return m.get(m.local(r.GetKey()), r, false)
 }
+
+// GetBorrowed returns immutable arena bytes for the node's gRPC encoder only.
+func (m *machine) GetBorrowed(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	return m.get(m.local(r.GetKey()), r, true)
+}
+
+func (m *machine) get(route *spb.Route, r *pb.GetRequest, borrow bool) (*pb.GetResponse, error) {
+	if r.GetKey() == "" {
+		return nil, invalid
+	}
+	b, err := m.lookup(bucketID(r.Key), route)
+	if err != nil {
+		return nil, err
+	}
+	peek := b.data.Peek
+	if borrow {
+		peek = b.data.PeekBorrowed
+	}
+	v := peek(r.Key, r.Rev)
+	res := &pb.GetResponse{Rev: v.Version.Rev, Data: v.Version.Data, LatestRev: v.LatestRev, Status: pb.GetStatus_GET_STATUS_MISS}
+	switch v.Status {
+	case store.GetHit:
+		res.Status = pb.GetStatus_GET_STATUS_HIT
+	case store.GetVersionNotFound:
+		res.Status = pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND
+	}
+	return res, nil
+}
+
 func (m *machine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
 	out, err := m.ApplyBucket(&spb.Command{Route: m.local(r.GetKey()), Request: &spb.Command_Put{Put: r}})
 	return out.GetPut(), err
@@ -151,20 +179,9 @@ func (m *machine) CheckBatch(req *pb.BatchPutRequest) error {
 func (m *machine) ReadBucket(q *spb.Query) (*spb.Result, error) {
 	switch r := q.Request.(type) {
 	case *spb.Query_Get:
-		if r.Get.GetKey() == "" {
-			return nil, invalid
-		}
-		b, err := m.lookup(bucketID(r.Get.Key), q.Route)
+		res, err := m.get(q.Route, r.Get, false)
 		if err != nil {
 			return nil, err
-		}
-		v := b.data.Peek(r.Get.Key, r.Get.Rev)
-		res := &pb.GetResponse{Rev: v.Version.Rev, Data: v.Version.Data, LatestRev: v.LatestRev, Status: pb.GetStatus_GET_STATUS_MISS}
-		switch v.Status {
-		case store.GetHit:
-			res.Status = pb.GetStatus_GET_STATUS_HIT
-		case store.GetVersionNotFound:
-			res.Status = pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND
 		}
 		return &spb.Result{Get: res}, nil
 	case *spb.Query_Pending:

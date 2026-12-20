@@ -2,13 +2,13 @@ package store
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 )
 
 // Format 2 encodes keys as base64 too. JSON escaping could otherwise turn
@@ -17,8 +17,8 @@ const checkpointFormat = 2
 
 // MaxCheckpointBytes bounds the complete JSON image of a full Store.
 // Each base64 string adds at most 4*n/3 + 8/3 bytes inside its quotes.
-// A key's JSON syntax costs 24 bytes, a version's at most 39 (20-digit
-// revision, quotes and comma), or 41 with null. These fit in 4/3 of the
+// A key's syntax costs 24 bytes plus up to 33 for a deadline. A version costs
+// at most 39 (20-digit revision), or 41 with null. These fit in 4/3 of the
 // 64 and 32 bytes already charged to Store. The header fits in 256 bytes.
 func (s *Store) MaxCheckpointBytes() int64 {
 	const header = 256
@@ -34,13 +34,14 @@ type checkpoint struct {
 	Config Config `json:"config"`
 	// Seq is the global revision counter; it also covers deleted revisions.
 	Seq uint64 `json:"seq"`
-	// Keys are ordered from most to least recently written (LRU front to back).
+	// Keys are ordered from most to least recently used (LRU front to back).
 	Keys []checkpointKey `json:"keys"`
 }
 
 type checkpointKey struct {
-	Key      string              `json:"key"`
-	Versions []checkpointVersion `json:"versions"`
+	Key       string              `json:"key"`
+	Versions  []checkpointVersion `json:"versions"`
+	ExpiresAt int64               `json:"expires_at,omitempty"`
 }
 
 type checkpointVersion struct {
@@ -50,21 +51,25 @@ type checkpointVersion struct {
 
 // Each size includes a trailing comma. The last version's comma replaces
 // the key's trailing comma. Only BEGIN needs this exact accounting.
-func versionBytes(v Version) int64 {
+func versionBytes(v stored) int64 {
 	n := len(`{"rev":0,"data":},`)
 	for rev := v.Rev; rev >= 10; rev /= 10 {
 		n++
 	}
-	if v.Data == nil {
+	size := v.dataLen()
+	if size == 0 {
 		return int64(n + len("null"))
 	}
-	return int64(n + 2 + base64.StdEncoding.EncodedLen(len(v.Data)))
+	return int64(n + 2 + base64.StdEncoding.EncodedLen(size))
 }
 
 func (e *entry) checkpointSize() int64 {
 	n := int64(len(`{"key":"","versions":[]}`) + base64.StdEncoding.EncodedLen(len(e.key)))
 	for _, v := range e.versions {
 		n += versionBytes(v)
+	}
+	if e.expiresAt != 0 {
+		n += int64(len(`,"expires_at":`) + len(strconv.FormatInt(e.expiresAt, 10)))
 	}
 	return n
 }
@@ -100,8 +105,9 @@ func (s *Store) CaptureSubset(keep func(string) bool, limit int64) (*CheckpointI
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type frozenKey struct {
-		key      string
-		versions []Version
+		key       string
+		versions  []stored
+		expiresAt int64
 	}
 	header, err := json.Marshal(checkpoint{Format: checkpointFormat, Config: s.cfg, Seq: s.seq, Keys: []checkpointKey{}})
 	if err != nil {
@@ -116,21 +122,25 @@ func (s *Store) CaptureSubset(keep func(string) bool, limit int64) (*CheckpointI
 	if size > limit {
 		return nil, ErrNoSpace
 	}
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*entry)
+	s.order.Descend(func(it recency) bool {
+		e := s.entries[it.key]
 		if keep != nil {
 			if !keep(e.key) {
-				continue
+				return true
 			}
 			size += e.checkpointSize()
 			if len(keys) == 0 {
 				size-- // no comma after the last key
 			}
 			if size > limit {
-				return nil, ErrNoSpace
+				return false
 			}
 		}
-		keys = append(keys, frozenKey{e.key, e.versions})
+		keys = append(keys, frozenKey{e.key, e.versions, e.expiresAt})
+		return true
+	})
+	if size > limit {
+		return nil, ErrNoSpace
 	}
 	encode := func(ctx context.Context, w io.Writer) error {
 		if grower, ok := w.(interface{ Grow(int) }); ok && size <= math.MaxInt {
@@ -147,10 +157,10 @@ func (s *Store) CaptureSubset(keep func(string) bool, limit int64) (*CheckpointI
 			}
 			versions = versions[:0]
 			for _, v := range k.versions {
-				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.Data})
+				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.ref.data()})
 			}
 			key := base64.StdEncoding.EncodeToString([]byte(k.key))
-			data, err := json.Marshal(checkpointKey{Key: key, Versions: versions})
+			data, err := json.Marshal(checkpointKey{Key: key, Versions: versions, ExpiresAt: k.expiresAt})
 			if err != nil {
 				return err
 			}
@@ -197,9 +207,8 @@ func (s *Store) RestoreWithImport(data []byte, staged *Store, allowEviction bool
 	if c.Config != s.cfg {
 		return fmt.Errorf("store: checkpoint config %+v differs from store config %+v", c.Config, s.cfg)
 	}
-	entries := make(map[string]*entry, len(c.Keys))
-	lru := list.New()
-	var used int64
+	st := newState(s.cfg)
+	front := make([]*entry, 0, len(c.Keys))
 	for _, k := range c.Keys {
 		if c.Format == checkpointFormat {
 			raw, err := base64.StdEncoding.DecodeString(k.Key)
@@ -208,36 +217,44 @@ func (s *Store) RestoreWithImport(data []byte, staged *Store, allowEviction bool
 			}
 			k.Key = string(raw)
 		}
-		if k.Key == "" || entries[k.Key] != nil {
+		if k.Key == "" || st.entries[k.Key] != nil {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
 		if n := len(k.Versions); n == 0 || n > s.cfg.MaxVersions {
 			return fmt.Errorf("store: checkpoint key %q has %d versions", k.Key, n)
 		}
-		e := &entry{key: k.Key}
+		if k.ExpiresAt < 0 {
+			return fmt.Errorf("store: checkpoint key %q has an invalid expiration deadline", k.Key)
+		}
+		e := &entry{key: k.Key, expiresAt: k.ExpiresAt}
 		var prev uint64
 		for _, v := range k.Versions {
-			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes {
+			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes || int64(len(k.Key))+int64(len(v.Data))+recordHeader > maxRecord {
 				return fmt.Errorf("store: checkpoint key %q has an invalid version", k.Key)
 			}
 			prev = v.Rev
-			e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
+			e.versions = append(e.versions, stored{Rev: v.Rev, ref: st.arena.add(k.Key, v.Rev, v.Data)})
 		}
 		e.size = e.computeSize()
-		used += e.size
-		e.elem = lru.PushBack(e)
-		entries[k.Key] = e
+		st.used += e.size
+		front = append(front, e)
+		st.entries[k.Key] = e
 	}
-	if used > s.cfg.MaxBytes {
-		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", used, s.cfg.MaxBytes)
+	st.setOrder(front)
+	if st.used > s.cfg.MaxBytes {
+		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", st.used, s.cfg.MaxBytes)
 	}
 
-	next := Store{cfg: s.cfg, entries: entries, used: used}
+	return s.install(c.Seq, st, staged, allowEviction)
+}
+
+func (s *Store) install(seq uint64, st state, staged *Store, allowEviction bool) error {
+	next := Store{cfg: s.cfg, state: st}
 	if err := next.ReserveImport(staged, allowEviction); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq, s.entries, s.lru, s.used, s.reserved = c.Seq, entries, lru, used, next.reserved
+	s.seq, s.state = seq, next.state
 	return nil
 }

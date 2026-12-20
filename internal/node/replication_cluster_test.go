@@ -242,16 +242,18 @@ func TestCrossRegionReplicationBacklogSnapshotsAndBothLeaderChanges(t *testing.T
 		return true
 	})
 	var revisions []uint64
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 506; i++ {
 		out, err := a.clients[first].Put(ctx, &pb.PutRequest{Key: "k", Data: fmt.Append(nil, i)})
 		if err != nil || out.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
 			t.Fatal(out, err)
 		}
 		revisions = append(revisions, out.Rev)
 	}
+	revisions = revisions[len(revisions)-6:]
+	eventuallyReplication(t, ctx, func() bool { return a.nodes[first].Status().SnapshotIndex > 500 })
 	a.start(2)
 	eventuallyReplication(t, ctx, func() bool {
-		return a.nodes[2].Status().SnapshotIndex > 0 && a.nodes[2].Store().Peek("k", 0).LatestRev == revisions[5]
+		return a.nodes[2].Status().SnapshotIndex > 500 && a.nodes[2].Store().Peek("k", 0).LatestRev == revisions[5]
 	})
 	a.stop(first)
 	next := a.leader()

@@ -77,7 +77,8 @@ type Config struct {
 	// MaxWireBytes bounds an incoming Raft message, including snapshots. Zero selects the default.
 	MaxWireBytes int64
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
-	// Zero selects the default (1000 applied entries).
+	// Zero selects the default (1000 applied entries). Normal checkpoints
+	// retain up to 500 preceding log entries for follower catch-up.
 	SnapshotEntries uint64
 	Logger          raft.Logger
 	Observer        Observer
@@ -231,6 +232,8 @@ type LearnerChecker interface {
 }
 
 // CheckpointStats describes the last successfully published local checkpoint.
+// Bytes is the encoded size of a Checkpoint-path snapshot; a streamed image is
+// not encoded at publication, so it is 0 there.
 type CheckpointStats struct {
 	Index                      uint64
 	Bytes                      int

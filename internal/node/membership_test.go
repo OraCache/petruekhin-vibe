@@ -92,7 +92,7 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 		}
 		return false
 	})
-	for i := 0; i < 24; i++ {
+	for i := 0; i < 524; i++ {
 		r, err := clients[leader].Put(ctx, &pb.PutRequest{Key: "key", Data: []byte(fmt.Sprint(i))})
 		if err != nil || r.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
 			t.Fatalf("Put: %v %v", r, err)
@@ -144,7 +144,7 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 	}
 	wait("learner restored versioned Store", func() bool {
 		got := nodes[3].Store().Peek("key", 0)
-		return string(got.Version.Data) == "23" && nodes[3].Status().IsLearner && nodes[3].Status().SnapshotIndex > 0
+		return string(got.Version.Data) == "523" && nodes[3].Status().IsLearner && nodes[3].Status().SnapshotIndex > 0
 	})
 	if nodes[3].Status().Ready {
 		t.Fatal("learner advertised readiness")
@@ -179,11 +179,11 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 		t.Fatalf("retry after election: %d %s", code, body)
 	}
 	get, err := clients[leader].Get(ctx, &pb.GetRequest{Key: "key"})
-	if err != nil || string(get.GetData()) != "23" || get.GetRev() != 24 {
+	if err != nil || string(get.GetData()) != "523" || get.GetRev() != 524 {
 		t.Fatalf("confirmed data lost: %v %v", get, err)
 	}
 	put, err := clients[leader].Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("new quorum")})
-	if err != nil || put.GetRev() != 25 {
+	if err != nil || put.GetRev() != 525 {
 		t.Fatalf("new quorum cannot write: %v %v", put, err)
 	}
 }

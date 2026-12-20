@@ -53,7 +53,7 @@ func (s *cacheServer) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetRespons
 		return nil, err
 	}
 	if route == nil {
-		return s.CacheGatewayServer.Get(ctx, r)
+		return s.n.inst.GetBorrowed(ctx, r)
 	}
 	res, err := s.n.inst.ReadBucket(ctx, &spb.Query{Route: route, Request: &spb.Query_Get{Get: r}})
 	return res.GetGet(), err

@@ -14,7 +14,10 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cache"
+	"github.com/OraCache/oracache/internal/sharding"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -203,6 +206,49 @@ func TestClusterPutGetAndFailover(t *testing.T) {
 	}
 }
 
+func TestRepeatedLongKeyFallsBackToInlineCheckpoint(t *testing.T) {
+	c := &cluster{network: shardraft.NewMemoryNetwork()}
+	for id := uint64(1); id <= 3; id++ {
+		cfg := testConfig(id, 3)
+		cfg.MaxCommandBytes, cfg.MaxWireBytes, cfg.SnapshotEntries = 1<<20, 8<<20, 512
+		cfg.ReadMode = shardraft.Local
+		data, err := store.New(store.Config{MaxVersions: 16, MaxBytes: 1 << 20, MaxValueBytes: 1024})
+		if err != nil {
+			t.Fatal(err)
+		}
+		machine := sharding.NewMachine(data, &spb.Group{GroupId: cfg.GroupID, ShardId: "0", Region: "test", MasterRegion: "test"}, 0, nil)
+		n, err := shardraft.NewInstance(cfg, machine, c.network)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.network.Register(n); err != nil {
+			t.Fatal(err)
+		}
+		c.nodes = append(c.nodes, n)
+	}
+	runNode(t, c.nodes[0])
+	runNode(t, c.nodes[1])
+	leader := c.leader(t, 0)
+	// The arena repeats the key per version; the inline checkpoint stores it once.
+	key := strings.Repeat("k", 512<<10)
+	for i := range 16 {
+		put(t, leader, key, fmt.Sprint(i))
+	}
+	for range 500 { // force peer 3 beyond the retained log tail
+		put(t, leader, "tail", "v")
+	}
+	eventually(t, "inline checkpoint", func() bool { return leader.Status().LastCheckpoint.Bytes > 0 })
+	late := c.nodes[2]
+	runNode(t, late)
+	eventually(t, "inline restore", func() bool { return late.Status().SnapshotIndex >= 512 && late.Status().Ready })
+	for rev := uint64(1); rev <= 16; rev++ {
+		got, err := late.Get(t.Context(), &pb.GetRequest{Key: key, Rev: rev})
+		if err != nil || string(got.GetData()) != fmt.Sprint(rev-1) {
+			t.Fatalf("restored revision %d: %v, %v", rev, got, err)
+		}
+	}
+}
+
 func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	c := newCluster(t, shardraft.Linearizable)
 	old := c.leader(t, 0)
@@ -223,10 +269,10 @@ func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	}
 	leader := c.leader(t, oldID)
 	var last *pb.PutResponse
-	for i := 0; i < 24; i++ {
+	for i := range 524 {
 		last = put(t, leader, "key", fmt.Sprintf("value-%d", i))
 	}
-	eventually(t, "leader compacted log", func() bool { return leader.Status().SnapshotIndex > old.Status().AppliedIndex })
+	eventually(t, "leader compacted log", func() bool { return leader.Status().SnapshotIndex > old.Status().AppliedIndex+500 })
 	for _, n := range c.nodes {
 		if n != old {
 			c.network.Cut(old.Status().GroupID, oldID, n.Status().PeerID, false)
@@ -235,7 +281,7 @@ func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	eventually(t, "old leader restored snapshot and caught up", func() bool {
 		backend := c.caches[oldID-1]
 		g, _ := backend.Get(context.Background(), &pb.GetRequest{Key: "key"})
-		return backend.restores.Load() > 0 && g.Rev == last.Rev && string(g.Data) == "value-23"
+		return backend.restores.Load() > 0 && g.Rev == last.Rev && string(g.Data) == "value-523"
 	})
 }
 

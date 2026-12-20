@@ -58,8 +58,70 @@ func TestOversizedTransferDefersCompaction(t *testing.T) {
 	m.encode = func(context.Context, io.Writer) error { return nil }
 	n.applied = 2
 	capture()
-	if first, _ := n.storage.FirstIndex(); first != 3 || n.snapshotIndex != 2 {
-		t.Fatal("compaction did not resume after transfer")
+	if first, _ := n.storage.FirstIndex(); first != 1 || n.snapshotIndex != 2 {
+		t.Fatal("checkpoint did not resume after transfer")
+	}
+}
+
+func TestCheckpointRetainsLogTail(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		n := Instance{storage: raft.NewMemoryStorage(), workerCtx: t.Context(),
+			cfg:   Config{MaxWireBytes: DefaultMaxWireBytes, SnapshotEntries: 1},
+			cache: snapshotTestMachine{encode: func(context.Context, io.Writer) error { return nil }}}
+		if stream {
+			n.cache = &fakeMachine{}
+		}
+		entries := make([]raftpb.Entry, 501)
+		for i := range entries {
+			entries[i] = raftpb.Entry{Index: uint64(i + 1), Term: 1}
+		}
+		if err := n.storage.Append(entries); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ index, first uint64 }{{500, 1}, {501, 2}} {
+			n.applied = tc.index
+			if err := n.maybeCheckpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if n.checkpointDone != nil {
+				if err := n.finishCheckpoint(<-n.checkpointDone); err != nil {
+					t.Fatal(err)
+				}
+				n.checkpointDone = nil
+			}
+
+			first, _ := n.storage.FirstIndex()
+			snap, _ := n.storage.Snapshot()
+			if (n.image != nil) != stream || first != tc.first || snap.Metadata.Index != tc.index {
+				t.Fatalf("stream=%v checkpoint %d: first=%d snapshot=%d", stream, tc.index, first, snap.Metadata.Index)
+			}
+		}
+	}
+}
+
+type transferMachine struct {
+	sizedMachine
+	transfer uint64
+}
+
+func (m *transferMachine) TransferID() uint64 { return m.transfer }
+
+func TestOversizedTransferDefersImage(t *testing.T) {
+	machine := &transferMachine{sizedMachine{&fakeMachine{}, sizedImage{DefaultMaxWireBytes}}, 7}
+	n := Instance{storage: raft.NewMemoryStorage(), cache: machine, applied: 1, cfg: Config{MaxWireBytes: DefaultMaxWireBytes, SnapshotEntries: 1}}
+	if err := n.storage.Append([]raftpb.Entry{{Index: 1, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.maybeCheckpoint(); err != nil || n.deferredFor != 7 || n.snapshotIndex != 0 {
+		t.Fatalf("oversize: %v", err)
+	}
+	machine.image = sizedImage{1}
+	if err := n.maybeCheckpoint(); err != nil || n.snapshotIndex != 0 {
+		t.Fatalf("retried deferred transfer: %v", err)
+	}
+	machine.transfer = 0
+	if err := n.maybeCheckpoint(); err != nil || n.snapshotIndex != 1 {
+		t.Fatalf("checkpoint after transfer: %v", err)
 	}
 }
 
@@ -114,7 +176,7 @@ func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || n.applied != 3 || n.snapshotIndex != 2 || first != 3 || snap.Metadata.Index != 2 || snap.Metadata.Term != 1 || !slices.Equal(snap.Metadata.ConfState.Voters, []uint64{1}) {
+			if err != nil || n.applied != 3 || n.snapshotIndex != 2 || first != 1 || snap.Metadata.Index != 2 || snap.Metadata.Term != 1 || !slices.Equal(snap.Metadata.ConfState.Voters, []uint64{1}) {
 				t.Fatalf("wrong snapshot: %v %+v first=%d", err, snap.Metadata, first)
 			}
 			var meta snapshotMetadata
