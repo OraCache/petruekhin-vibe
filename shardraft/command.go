@@ -115,6 +115,32 @@ func decodeLegacyOperation(op operation, payload []byte) (operation, error) {
 	return 0, fmt.Errorf("invalid legacy replicated operation %d", op)
 }
 
+func commandCategory(req proto.Message) string {
+	switch r := req.(type) {
+	case *pb.PutRequest, *pb.BatchPutRequest, *pb.DeleteRequest,
+		*spb.PutWithExpirationRequest, *spb.BatchPutWithExpirationRequest:
+		return "write"
+	case *spb.TouchBatchRequest:
+		return "touch"
+	case *spb.ExpireRequest:
+		return "expire"
+	case *rpb.AckOutboxRequest:
+		return "ack"
+	case *rpb.ReplicateRequest:
+		return "replicate"
+	case *bpb.Command:
+		switch r.Request.(type) {
+		case *bpb.Command_Put, *bpb.Command_Delete:
+			return "write"
+		case *bpb.Command_Ack:
+			return "ack"
+		case *bpb.Command_Replicate:
+			return "replicate"
+		}
+	}
+	return ""
+}
+
 func decodeRequest(op operation, data []byte) (proto.Message, error) {
 	var message proto.Message
 	switch op {

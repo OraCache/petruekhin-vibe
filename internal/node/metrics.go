@@ -13,6 +13,7 @@ type raftMetrics struct {
 	replica            *Node
 	gauges             []*prometheus.Desc
 	stages             map[shardraft.TimingStage]prometheus.Observer
+	commands           *prometheus.HistogramVec
 	sendErrors         prometheus.Counter
 	snapshotSendErrors prometheus.Counter
 }
@@ -45,7 +46,10 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 			Name: "oracache_raft_transport_snapshot_send_errors_total", Help: "Failed outbound Raft snapshot transport sends.", ConstLabels: labels,
 		}),
 	}
-	durations := cpmetrics.NewDuration(prometheus.WrapRegistererWith(labels, reg),
+	replicaReg := prometheus.WrapRegistererWith(labels, reg)
+	m.commands = cpmetrics.NewDuration(replicaReg, "oracache_raft_command_apply_duration_seconds",
+		"Time spent applying a committed command in the Raft owner loop.", "command")
+	durations := cpmetrics.NewDuration(replicaReg,
 		"oracache_raft_stage_duration_seconds", "Raft stage duration in seconds.", "stage")
 	m.stages = map[shardraft.TimingStage]prometheus.Observer{
 		shardraft.StageApply:      durations.WithLabelValues("apply"),
@@ -89,6 +93,10 @@ func boolGauge(value bool) float64 {
 
 func (m *raftMetrics) ObserveDuration(stage shardraft.TimingStage, duration time.Duration) {
 	m.stages[stage].Observe(duration.Seconds())
+}
+
+func (m *raftMetrics) ObserveCommandDuration(command string, duration time.Duration) {
+	m.commands.WithLabelValues(command).Observe(duration.Seconds())
 }
 
 func (m *raftMetrics) RecordSendError()         { m.sendErrors.Inc() }

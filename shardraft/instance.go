@@ -743,9 +743,7 @@ func (n *Instance) processReady() error {
 					if err != nil {
 						return err
 					}
-					started := time.Now()
 					response, err := n.applyCommand(op, payload)
-					n.observe(StageApply, started)
 					if !expectedApplicationError(err) {
 						return fmt.Errorf("apply entry %d: %w", entry.Index, err)
 					}

@@ -95,6 +95,19 @@ func (n *Instance) validatePartition(req proto.Message) error {
 }
 
 func (n *Instance) applyCommand(op operation, payload []byte) (proto.Message, error) {
+	var req proto.Message
+	if o := n.cfg.Observer; o != nil {
+		started := time.Now()
+		defer func() {
+			duration := time.Since(started)
+			o.ObserveDuration(StageApply, duration)
+			if commands, ok := o.(interface{ ObserveCommandDuration(string, time.Duration) }); ok {
+				if category := commandCategory(req); category != "" {
+					commands.ObserveCommandDuration(category, duration)
+				}
+			}
+		}()
+	}
 	if op == opEnableIdempotency {
 		if n.cfg.IdempotencyPolicy == "" || string(payload) != n.cfg.IdempotencyPolicy {
 			return nil, errors.New("Raft entry requires matching idempotency_v1 settings")
@@ -103,7 +116,6 @@ func (n *Instance) applyCommand(op operation, payload []byte) (proto.Message, er
 		n.enableIndex = 0
 		return nil, nil
 	}
-	var req proto.Message
 	if op != opExpireIdempotency {
 		var err error
 		req, err = decodeRequest(op, payload)

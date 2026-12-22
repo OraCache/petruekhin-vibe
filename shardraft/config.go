@@ -49,6 +49,8 @@ const (
 // return promptly and be safe to call on the owner loop or transport workers.
 // An observer may also implement RecordSnapshotSendError() for the subset of
 // send errors that occurred while sending snapshots.
+// ObserveCommandDuration(string, time.Duration) is optional and receives a
+// fixed command category and the time spent applying it on the owner loop.
 type Observer interface {
 	ObserveDuration(TimingStage, time.Duration)
 	RecordSendError()
