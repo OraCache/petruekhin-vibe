@@ -1,0 +1,22 @@
+{
+  "revision": 1,
+  "partition_count": 8,
+  "regions": [
+    {"id": "region-a", "role": "master"},
+    {"id": "region-b", "role": "slave"}
+  ],
+  "nodes": [
+{% for node in groups.storage | sort %}
+    {"id": "{{ node }}", "region": "region-{{ node[0] }}", "address": "{{ hostvars[node].private_ip }}:28091", "raft_address": "http://{{ hostvars[node].private_ip }}:28191/raft"}{{ ',' if not loop.last else '' }}
+{% endfor %}
+  ],
+  "partitions": [
+{% for region in ['a', 'b'] %}
+{% for shard in range(8) %}
+{% set prefix = region ~ '-' ~ shard %}
+    {"partition_id": {{ shard }}, "region": "region-{{ region }}", "group_id": "region-{{ region }}/shard-{{ shard }}/replication-1",
+     "leader_node_id": "{{ prefix }}-1", "replica_node_ids": ["{{ prefix }}-1", "{{ prefix }}-2", "{{ prefix }}-3"]}{{ ',' if region == 'a' or not loop.last else '' }}
+{% endfor %}
+{% endfor %}
+  ]
+}

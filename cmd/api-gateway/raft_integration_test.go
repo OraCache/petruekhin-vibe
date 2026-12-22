@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/OraCache/oracache/internal/tracing"
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +21,9 @@ import (
 	"github.com/OraCache/oracache/internal/gateway"
 	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/statestore"
+	"go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -32,7 +37,25 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	t.Cleanup(cancel)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	store := statestore.NewMemory()
+	spans := tracetest.NewSpanRecorder()
+	tp := trace.NewTracerProvider(trace.WithSpanProcessor(spans), trace.WithSampler(trace.AlwaysSample()))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
 
+	gatewayTP, storageTP := tp, tp
+	if os.Getenv("ORA_OBS_SMOKE") == "1" {
+		defer tracing.Profile("oracache-rf3", "loopback")()
+		start := func(name string) *trace.TracerProvider {
+			provider, stop, err := tracing.Start(name, "loopback")
+			if err != nil || provider == nil {
+				t.Fatalf("OTLP: %v", err)
+			}
+			t.Cleanup(func() { stop(logger) })
+			sdk := provider.(*trace.TracerProvider)
+			sdk.RegisterSpanProcessor(spans)
+			return sdk
+		}
+		gatewayTP, storageTP = start("api-gateway"), start("storage-node")
+	}
 	var cpUnavailable atomic.Bool
 	cpListener := raftTestListener(t)
 	cpServer := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (any, error) {
@@ -73,7 +96,7 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 			NodeID: peer.NodeID, Region: region, GroupID: "integration/group", PeerID: peer.ID, Peers: peers,
 			GRPCListener: clientListeners[i], RaftListener: raftListeners[i], CPAddr: cpListener.Addr().String(),
 			HeartbeatInterval: time.Second, ConfigPullInterval: time.Second, TickInterval: 25 * time.Millisecond,
-			ElectionTicks: 10, Logger: logger,
+			ElectionTicks: 10, Logger: logger, TracerProvider: storageTP,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -96,7 +119,7 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	poller := gateway.NewPoller(controlplanev1.NewControlPlaneAPIClient(cpConn), router, "test-gateway")
 	poller.Logger, poller.RPCTimeout = logger, 300*time.Millisecond
 	listener := raftTestListener(t)
-	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger)
+	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger, gatewayTP)
 	t.Cleanup(stopGateway)
 	client := gatewayv1.NewCacheGatewayClient(raftTestClient(t, listener))
 
@@ -114,6 +137,11 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	seed, err := client.Put(ctx, &gatewayv1.PutRequest{Key: key, Data: []byte("before")})
 	if err != nil || seed.GetStatus() != gatewayv1.PutStatus_PUT_STATUS_OK {
 		t.Fatalf("initial PUT: %v, %v", seed, err)
+	}
+
+	assertPutTrace(t, ctx, spans)
+	if os.Getenv("ORA_OBS_SMOKE") == "1" {
+		t.Log("TraceID", spans.Ended()[0].SpanContext().TraceID())
 	}
 
 	cpUnavailable.Store(true)
@@ -157,6 +185,47 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 		leader, err := router.WriteLeader(0)
 		return err == nil && leader.NodeID == newLeader && router.Revision() == topology.Revision
 	})
+}
+
+func assertPutTrace(t *testing.T, ctx context.Context, spans *tracetest.SpanRecorder) {
+	t.Helper()
+	waitRaftScenario(t, ctx, "five spans for gateway PUT", func() bool { return len(spans.Ended()) >= 5 })
+	ended := spans.Ended()
+	if len(ended) != 5 {
+		t.Fatalf("PUT spans = %d, want 5", len(ended))
+	}
+	var gateway, forwarded, storage trace.ReadOnlySpan
+	for _, span := range ended {
+		if span.SpanKind() == oteltrace.SpanKindClient {
+			forwarded = span
+		} else if span.SpanKind() == oteltrace.SpanKindServer {
+			if !span.Parent().IsValid() {
+				gateway = span
+			} else {
+				storage = span
+			}
+		}
+	}
+	if gateway == nil || forwarded == nil || storage == nil ||
+		forwarded.Parent().SpanID() != gateway.SpanContext().SpanID() ||
+		storage.Parent().SpanID() != forwarded.SpanContext().SpanID() || !storage.Parent().IsRemote() {
+		t.Fatal("want gateway server → gateway client → storage server")
+	}
+	waits := map[string]bool{}
+	for _, span := range ended {
+		if span.SpanContext().TraceID() != gateway.SpanContext().TraceID() {
+			t.Fatalf("span %q started a separate trace", span.Name())
+		}
+		if span.SpanKind() == oteltrace.SpanKindInternal {
+			if span.Parent().SpanID() != storage.SpanContext().SpanID() || len(span.Attributes()) != 0 {
+				t.Fatalf("unexpected parent or attributes for %s", span.Name())
+			}
+			waits[span.Name()] = true
+		}
+	}
+	if !waits["raft.admission"] || !waits["raft.result"] {
+		t.Fatalf("missing Raft waits: %v", waits)
+	}
 }
 
 func raftTestListener(t *testing.T) net.Listener {

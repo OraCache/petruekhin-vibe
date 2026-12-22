@@ -1,0 +1,64 @@
+package sharding
+
+import (
+	"fmt"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/store"
+	"strconv"
+)
+
+// Fresh disposable groups only. Use the same assignment as seven sequential AddShard calls.
+func fixtureOwners() []string {
+	ids := make([]string, count)
+	for i := range ids {
+		ids[i] = initialShard
+	}
+	for i := 1; i < 8; i++ {
+		next, err := plan(ids, strconv.Itoa(i))
+		if err != nil {
+			panic(err)
+		}
+		ids = next
+	}
+	return ids
+}
+func fixtureRoutes(cfg Config, top *spb.Topology) {
+	top.Target = fixtureOwners()
+	for region, local := range top.Current {
+		for i, id := range top.Target {
+			group := cfg.Groups[id][region]
+			if group == "" {
+				panic("missing fixture group")
+			}
+			local.Buckets[i] = &spb.Route{ShardId: id, GroupId: group, Epoch: 1}
+		}
+	}
+}
+func fixtureFill(m *machine) {
+	if m.data.Stats().Keys != 0 {
+		panic("fixture needs empty store")
+	}
+	m.slots = [count]slot{}
+	for i, id := range fixtureOwners() {
+		if m.shard == id {
+			m.slots[i] = slot{live: m.emptyBucket(), epoch: 1}
+		}
+	}
+	value := make([]byte, 10000)
+	n := 0
+	for i := range fixtureKeys {
+		key := "bench-" + strconv.Itoa(i)
+		if m.slots[bucketID(key)].live == nil {
+			continue
+		}
+		copy(value, key)
+		n++
+		r, err := m.data.Put(key, value, nil)
+		if err != nil || r.Status != store.PutOK || r.Rev != uint64(n) {
+			panic(fmt.Sprintf("fixture %s: %+v %v", key, r, err))
+		}
+	}
+	if n == 0 || m.data.Stats().Keys != n {
+		panic("fixture missing keys or evictions")
+	}
+}

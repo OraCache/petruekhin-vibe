@@ -1,0 +1,40 @@
+[Unit]
+Description=OraCache {{ inventory_hostname }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=BENCH_BATCH=1
+Type=exec
+DynamicUser=yes
+NoNewPrivileges=yes
+Restart=no
+{% if inventory_hostname == 'cp' %}
+StateDirectory=oracache
+ExecStart=/opt/oracache/cp-api --config=/opt/oracache/cp.json \
+  --membership-state=/var/lib/oracache/membership.json \
+  --listen={{ private_ip }}:28081 --metrics-listen={{ private_ip }}:9464
+{% elif inventory_hostname in groups.gateways %}
+ExecStart=/opt/oracache/api-gateway --node-id={{ inventory_hostname }} --region=region-{{ inventory_hostname[-1] }} \
+  --cp-addr={{ hostvars.cp.private_ip }}:28081 --poll-interval=1s \
+  --listen={{ private_ip }}:28080 --status-listen={{ private_ip }}:9466
+{% else %}
+{% set region = inventory_hostname[0] %}
+{% set shard = inventory_hostname.split('-')[1] if inventory_hostname.count('-') == 2 else '0' %}
+Environment=GOMEMLIMIT=26GiB
+ExecStart=/opt/oracache/storage-node --node-id={{ inventory_hostname }} --peer-id={{ inventory_hostname[-1] }} \
+  --cp-addr={{ hostvars.cp.private_ip }}:28081 --heartbeat-interval=1s \
+  --grpc-listen={{ private_ip }}:28091 --raft-listen={{ private_ip }}:28191 \
+  --region=region-{{ region }} --shard-id={{ shard }} --group-id=region-{{ region }}/shard-{{ shard }}/replication-1 \
+  --replication-parallelism=8 --retain-entries=5000 --compact-entries=10000 \
+  --read-mode=leader-local --max-versions=1 --max-bytes=18000000000 --max-raft-wire-bytes=27917287424 \
+{% for id in [1, 2, 3] %}
+{% set peer = inventory_hostname.rsplit('-', 1)[0] ~ '-' ~ id %}
+  --peer={{ id }},{{ peer }},{{ hostvars[peer].private_ip }}:28091,http://{{ hostvars[peer].private_ip }}:28191/raft \
+{% endfor %}
+{% if region == 'a' %}
+  --replication-target-region=region-b --replication-outbox-limit=200000
+{% else %}
+  --replication-outbox-limit=200000 --replication-source-region=region-a --replication-source-group=region-a/shard-{{ shard }}/replication-1
+{% endif %}
+{% endif %}

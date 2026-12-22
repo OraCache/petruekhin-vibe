@@ -451,6 +451,9 @@ func TestSealChecksOwnershipFieldsOnly(t *testing.T) {
 	if _, err := src.ReadBucket(&spb.Query{Route: route, Request: &spb.Query_Get{Get: &pb.GetRequest{Key: keyIn(0)}}}); !errors.Is(err, switching) {
 		t.Fatalf("read passed seal: %v", err)
 	}
+	if _, err := src.GetBorrowed(t.Context(), &pb.GetRequest{Key: keyIn(0)}); !errors.Is(err, switching) {
+		t.Fatalf("borrowed read passed seal: %v", err)
+	}
 	after, err := src.Checkpoint()
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("sealed state changed: %v", err)
@@ -518,18 +521,18 @@ func TestSealAccountsForImportEnvelope(t *testing.T) {
 }
 
 func TestBucketOutboxByteLimit(t *testing.T) {
-	src, _, tr := testMachines(t)
+	src, _, tr := transferPair(t, store.Config{MaxValueBytes: 160 << 10}, 100_000)
 	for range 51 {
-		apply(t, src, write(tr.From, make([]byte, 10<<10)))
+		apply(t, src, write(tr.From, make([]byte, 160<<10)))
 	}
 	s := src.slots[0].live.stream
 	overhead := pendingSize(s.Pending[0]) - len(s.Pending[0].Data)
-	available := outboxBytes - proto.Size(s) - overhead
+	available := (8 << 20) - proto.Size(s) - overhead
 	if _, err := src.ApplyBucket(write(tr.From, make([]byte, available+1))); !errors.Is(err, waitForOutbox) || s.Sequence != 51 {
 		t.Fatalf("over limit: sequence=%d err=%v", s.Sequence, err)
 	}
 	apply(t, src, write(tr.From, make([]byte, available)))
-	if proto.Size(s) != outboxBytes {
+	if proto.Size(s) != 8<<20 {
 		t.Fatal("expected a full bucket outbox")
 	}
 	acknowledge(t, src, keyIn(0), 1, s.Sequence)

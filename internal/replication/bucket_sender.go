@@ -9,6 +9,7 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/replication/v1"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -20,16 +21,17 @@ import (
 // owner-fenced ACK. Destination addresses come from the target region's map.
 type BucketSource interface {
 	Status() shardraft.Status
-	Next(context.Context) (*pb.ReplicateRequest, []string, func(context.Context) error, error)
+	Next(context.Context, [partition.DefaultCount]byte) (*pb.ReplicateRequest, []string, func(context.Context) error, error)
 	Refresh()
 }
 
 type BucketSender struct {
-	source  BucketSource
-	logger  *slog.Logger
-	mu      sync.Mutex
-	clients map[string]*bucketClient
-	closed  bool
+	Parallelism int
+	source      BucketSource
+	logger      *slog.Logger
+	mu          sync.Mutex
+	clients     map[string]*bucketClient
+	closed      bool
 }
 
 type bucketClient struct {
@@ -134,22 +136,58 @@ func (s *BucketSender) deliver(ctx context.Context, req *pb.ReplicateRequest, ad
 }
 
 func (s *BucketSender) Run(ctx context.Context) {
+	limit := s.Parallelism
+	if limit == 0 {
+		limit = 4
+	}
+	type completion struct {
+		id uint32
+		ok bool
+	}
+	done := make(chan completion, limit)
+	var skip [partition.DefaultCount]byte
+	const (
+		busy  = 1
+		retry = 2
+	)
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	active := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			for id, state := range skip {
+				if state == retry {
+					skip[id] = 0
+				}
+			}
+		case result := <-done:
+			active--
+			skip[result.id] = 0
+			if !result.ok {
+				skip[result.id] = retry
+			}
 		}
-		for s.active() && ctx.Err() == nil {
-			req, addresses, ack, err := s.source.Next(ctx)
-			if err != nil || req == nil || !s.deliver(ctx, req, addresses) {
+		// Only the dispatcher scans. Reserve a bucket through the source Raft ACK.
+		for active < limit && ctx.Err() == nil && s.active() {
+			req, addresses, ack, err := s.source.Next(ctx, skip)
+			if err != nil || req == nil || len(req.Batch.GetEvents()) == 0 {
 				break
 			}
-			if err := ack(ctx); err != nil {
+			id := partition.Of(req.Batch.Events[0].Key, partition.DefaultCount)
+			if skip[id] != 0 {
 				break
 			}
+			skip[id] = busy
+			active++
+			workers.Go(func() {
+				ok := s.deliver(ctx, req, addresses) && ctx.Err() == nil && s.active() && ack(ctx) == nil
+				done <- completion{id, ok}
+			})
 		}
 	}
 }

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Real local Terraform state only. No provider, network or systemd manager required.
+set -euo pipefail
+src=$(cd "$(dirname "$0")" && pwd)
+d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
+cd "$d"
+export TF_CLI_CONFIG_FILE=/dev/null
+unset TF_DATA_DIR TF_WORKSPACE TF_CLI_ARGS TF_CLI_ARGS_init TF_CLI_ARGS_apply TF_CLI_ARGS_plan
+printf '%s\n' 'resource "terraform_data" "probe" {}' >main.tf
+terraform init -input=false >/dev/null
+terraform apply -auto-approve >/dev/null
+cp terraform.tfstate foreign.tfstate
+mkdir ora-12345678
+printf '{}\n' >terraform.tfvars.json
+cp terraform.tfvars.json ora-12345678/vars
+touch active
+printf '%s\n' 'import os,sys' 'assert sys.argv[1:]==["verify"] and not any(k.startswith("TF_") for k in os.environ)' >cloud.py
+export TF_CLI_ARGS_destroy=-state=foreign.tfstate TF_WORKSPACE=foreign TF_DATA_DIR=foreign
+expire(){ bash "$src/expiry.sh" ora-12345678 "$1" "$(command -v terraform)" "$(command -v python3)"; }
+expire 4102444800
+cmp terraform.tfstate foreign.tfstate
+# Recreate a failed cleanup, then invoke the same calendar job again.
+mv cloud.py disabled
+if expire 1 2>/dev/null; then exit 1; fi
+test ! -e ora-12345678/verified
+mv disabled cloud.py
+expire 1
+test -f ora-12345678/verified
+python3 -c 'import json;assert not json.load(open("terraform.tfstate"))["resources"];assert json.load(open("foreign.tfstate"))["resources"]'
+if bash "$src/apply.sh" ora-12345678 1; then exit 1; fi
+printf 'PASS: state isolation, early tick, failed verify, retry, expired plan\n'

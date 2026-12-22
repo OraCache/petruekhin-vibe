@@ -9,7 +9,7 @@ x-storage: &storage
     - /storage-node
     - --grpc-listen=0.0.0.0:28091
     - --raft-listen=0.0.0.0:28191
-    - --read-mode=${ORACACHE_STORAGE_READ_MODE:-linearizable}
+    - --read-mode=${ORACACHE_STORAGE_READ_MODE:-leader-local}
     - --peer=1,node-1,127.0.0.1:28091,http://node-1:28191/raft
     - --peer=2,node-2,127.0.0.1:28092,http://node-2:28191/raft
     - --peer=3,node-3,127.0.0.1:28093,http://node-3:28191/raft

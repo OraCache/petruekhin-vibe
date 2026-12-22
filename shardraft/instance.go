@@ -33,7 +33,21 @@ type request struct {
 	capability     bool
 	proof          *idempotencyProof
 	learnerChecked bool
+	// borrow asks a Get to return state-machine bytes without copying. Only the
+	// gRPC server adapter sets it, because it marshals the response immediately.
+	borrow bool
+	// framed means data is a command frame: commandHeader reserved bytes (filled
+	// when the proposal ID is assigned) followed by the marshalled request.
+	framed bool
 }
+
+func (r request) body() []byte {
+	if r.framed {
+		return r.data[commandHeader:]
+	}
+	return r.data
+}
+
 type pendingRequest struct {
 	request
 	readIndex     uint64
@@ -44,6 +58,10 @@ type pendingRequest struct {
 type outgoing struct {
 	data     []byte
 	snapshot bool
+	// image is set for a metadata-only MsgSnap: message is the original, data
+	// its serialization.
+	image   SnapshotImage
+	message raftpb.Message
 }
 type delivery struct {
 	to       uint64
@@ -69,12 +87,14 @@ type Instance struct {
 	peers            map[uint64]Peer
 	requests         chan request
 	incoming         chan raftpb.Message
+	snapshots        chan stagedSnapshot // detached images from ReceiveSnapshot
+	snapshotSlot     chan struct{}       // one incoming transfer at a time
 	deliveries       chan delivery
 	outbound         map[uint64]chan outgoing
 	stop             chan struct{}
 	done             chan struct{}
 	mu               sync.Mutex
-	lifecycle        int // 0 constructed, 1 running, 2 stopped
+	lifecycle        int // 0 constructed, 1 running, 2 stopped, 3 restart saved
 	stopOnce         sync.Once
 	observed         atomic.Pointer[Status]
 	heartbeat        atomic.Pointer[heartbeatSnapshot]
@@ -101,9 +121,15 @@ type Instance struct {
 	workerCtx          context.Context
 	workers            sync.WaitGroup
 	deferredFor        uint64
+	leaderTerm         uint64
+	leaderID           uint64
+	leaderCommit       uint64
+	leaderUntil        time.Time
+	image              *publishedImage // source of the snapshot held in storage
+	staged             *stagedSnapshot // image of the message being stepped
 }
 
-// NewInstance bootstraps a group, or prepares an empty joining member.
+// NewInstance resumes a saved peer, bootstraps a group, or prepares an empty joining member.
 // Every initial peer must receive the same group identity and peer list.
 // The cache must be empty unless SnapshotOnBootstrap is set for a fresh seed.
 // No goroutines or network listeners are started here.
@@ -136,21 +162,11 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		}
 	}
 	storage := raft.NewMemoryStorage()
-	raw, err := raft.NewRawNode(&raft.Config{
-		ID: cfg.PeerID, Storage: storage,
-		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
-		MaxSizePerMsg: 1 << 20, MaxCommittedSizePerReady: 16 << 20,
-		MaxUncommittedEntriesSize: 64 << 20, MaxInflightMsgs: 64,
-		CheckQuorum: true, PreVote: true, ReadOnlyOption: raft.ReadOnlySafe,
-		DisableProposalForwarding: true, Logger: cfg.Logger,
-	})
-	if err != nil {
-		return nil, err
-	}
 	n := &Instance{
-		cfg: cfg, wireGroup: cfg.GroupID, cache: cache, transport: transport, raw: raw, storage: storage, clockAnchor: time.Now(),
+		cfg: cfg, wireGroup: cfg.GroupID, cache: cache, transport: transport, storage: storage, clockAnchor: time.Now(),
 		peers: make(map[uint64]Peer), requests: make(chan request),
-		incoming: make(chan raftpb.Message, 64), deliveries: make(chan delivery, 64),
+		incoming: make(chan raftpb.Message, 128), deliveries: make(chan delivery, 128),
+		snapshots: make(chan stagedSnapshot), snapshotSlot: make(chan struct{}, 1),
 		outbound: make(map[uint64]chan outgoing), stop: make(chan struct{}), done: make(chan struct{}),
 		pending: make(map[requestID]*pendingRequest),
 		removed: make(map[uint64]bool), operations: make(map[string]membershipRecord),
@@ -176,10 +192,27 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		}
 		initial = append(initial, raft.Peer{ID: p.ID, Context: data})
 		if p.ID != cfg.PeerID {
-			n.outbound[p.ID] = make(chan outgoing, 8)
+			n.outbound[p.ID] = make(chan outgoing, peerQueue)
 		}
 	}
-	if !cfg.Join {
+	if cfg.RestartPath != "" {
+		if err := n.loadRestart(); err != nil {
+			return nil, fmt.Errorf("load restart %s: %w", cfg.RestartPath, err)
+		}
+	}
+	raw, err := raft.NewRawNode(&raft.Config{
+		ID: cfg.PeerID, Storage: storage, Applied: n.applied,
+		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
+		MaxSizePerMsg: 1 << 20, MaxCommittedSizePerReady: 16 << 20,
+		MaxUncommittedEntriesSize: 128 << 20, MaxInflightMsgs: 128, MaxInflightBytes: 128 << 20,
+		CheckQuorum: true, PreVote: true, ReadOnlyOption: raft.ReadOnlySafe,
+		DisableProposalForwarding: true, Logger: cfg.Logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	n.raw = raw
+	if !cfg.Join && n.applied == 0 {
 		if err := raw.Bootstrap(initial); err != nil {
 			return nil, err
 		}
@@ -190,21 +223,21 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 }
 
 // Status returns the latest diagnostic snapshot, including in-progress apply.
-func (n *Instance) Status() Status { return *n.observed.Load() }
+func (n *Instance) Status() Status { return n.observed.Load().current() }
 
 // HeartbeatStatus returns the snapshot from the end of a Raft owner iteration.
 // It preserves the readiness observation used by Control Plane routing.
-func (n *Instance) HeartbeatStatus() Status { return n.heartbeat.Load().status }
+func (n *Instance) HeartbeatStatus() Status { return n.heartbeat.Load().status.current() }
 
 // HeartbeatState returns the status and membership from the same owner iteration.
 func (n *Instance) HeartbeatState() (Status, Membership) {
 	snapshot := n.heartbeat.Load()
-	return snapshot.status, snapshot.membership.clone()
+	return snapshot.status.current(), snapshot.membership.clone()
 }
 
 func (n *Instance) snapshot(running bool, lastError string) *Status {
 	s := n.raw.BasicStatus()
-	return &Status{IdempotencyEnabled: n.idempotencyEnabled, IdempotencyClock: n.idempotencyClock,
+	st := &Status{IdempotencyEnabled: n.idempotencyEnabled, IdempotencyClock: n.idempotencyClock,
 		RegionID: n.cfg.RegionID, ShardID: n.cfg.ShardID, GroupID: n.cfg.GroupID, PeerID: n.cfg.PeerID,
 		LastCheckpoint: n.lastCheckpoint, Role: s.RaftState.String(), Term: s.Term, LeaderID: s.Lead,
 		CommitIndex: s.Commit, AppliedIndex: n.applied, SnapshotIndex: n.snapshotIndex, LastIndex: n.lastIndex,
@@ -212,6 +245,19 @@ func (n *Instance) snapshot(running bool, lastError string) *Status {
 		Ready:   running && n.canServe() && !n.awaitingBootstrapCheckpoint() && s.Lead != 0 && n.applied >= s.Commit,
 		Running: running, LastError: lastError,
 	}
+	if st.Ready && s.RaftState != raft.StateLeader {
+		st.Ready = n.leaderTerm == s.Term && n.leaderID == s.Lead && n.applied >= n.leaderCommit && !n.leaderUntil.IsZero()
+		st.leaderUntil = n.leaderUntil
+	}
+	return st
+}
+
+// Expire even if the owner is blocked applying entries or restoring a snapshot.
+func (s Status) current() Status {
+	if !s.leaderUntil.IsZero() && time.Now().After(s.leaderUntil) {
+		s.Ready = false
+	}
+	return s
 }
 
 func (n *Instance) publish(running bool, lastError string) {
@@ -268,6 +314,7 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 		cancel()
 		n.workers.Wait()
 		n.checkpointDone = nil
+		n.discardStaged()
 		for id, p := range n.pending {
 			p.reply <- result{err: unavailable("instance stopped; proposed writes may have committed")}
 			delete(n.pending, id)
@@ -288,6 +335,8 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 		if err := n.processReady(); err != nil {
 			return err
 		}
+		// An image Raft did not accept in this iteration is released.
+		n.discardStaged()
 		n.completeReads()
 		n.publish(true, "")
 		select {
@@ -305,6 +354,30 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 				continue
 			}
 			if err := n.raw.Step(m); err != nil && err != raft.ErrStepPeerNotFound && err != raft.ErrProposalDropped {
+				return err
+			}
+			if m.Type == raftpb.MsgApp || (m.Type == raftpb.MsgHeartbeat && m.Index != 0) {
+				s := n.raw.BasicStatus()
+				if m.Term == s.Term && m.From == s.Lead && s.RaftState == raft.StateFollower {
+					if n.leaderTerm != s.Term || n.leaderID != s.Lead {
+						n.leaderTerm, n.leaderID, n.leaderCommit = s.Term, s.Lead, 0
+					}
+					commit := m.Commit
+					if m.Type == raftpb.MsgHeartbeat {
+						commit = m.Index
+					}
+					n.leaderCommit = max(n.leaderCommit, commit)
+					n.leaderUntil = time.Now().Add(n.cfg.TickInterval * time.Duration(n.cfg.ElectionTicks))
+				}
+			}
+		case s := <-n.snapshots:
+			// The placeholder was validated by ReceiveSnapshot. Raft decides whether
+			// it is accepted; only then does the next Ready carry it for restore.
+			n.staged = &s
+			if !n.known.Load().(map[uint64]bool)[s.msg.From] {
+				continue
+			}
+			if err := n.raw.Step(s.msg); err != nil && err != raft.ErrStepPeerNotFound && err != raft.ErrProposalDropped {
 				return err
 			}
 		case d := <-n.deliveries:
@@ -366,6 +439,14 @@ func (n *Instance) Step(ctx context.Context, group string, data []byte) error {
 	if !known || m.From == n.cfg.PeerID || m.To != n.cfg.PeerID || raft.IsLocalMsg(m.Type) || m.Type == raftpb.MsgProp || m.Type == raftpb.MsgReadIndex {
 		return status.Error(codes.InvalidArgument, "invalid Raft message source, target or type")
 	}
+	if m.Type == raftpb.MsgSnap {
+		if m.Snapshot == nil {
+			return status.Error(codes.InvalidArgument, "missing Raft snapshot")
+		}
+		if _, placeholder := snapshotImageID(m.Snapshot.Data); placeholder {
+			return status.Error(codes.InvalidArgument, "snapshot image requires a snapshot stream")
+		}
+	}
 	if !n.Status().Running {
 		return unavailable("instance is not running")
 	}
@@ -387,22 +468,49 @@ func (n *Instance) sendLoop(ctx context.Context, peer uint64, queue <-chan outgo
 		case <-ctx.Done():
 			return
 		case m := <-queue:
-			timeout := n.cfg.SendTimeout
-			if m.snapshot {
-				timeout = n.cfg.SnapshotSendTimeout
+			if m.image != nil {
+				// A long transfer must not delay heartbeats and appends to the same
+				// peer. Raft keeps at most one snapshot in flight per follower.
+				n.workers.Add(1)
+				go func() {
+					defer n.workers.Done()
+					n.deliver(ctx, peer, m)
+				}()
+				continue
 			}
-			attempt, cancel := context.WithTimeout(ctx, timeout)
-			err := n.transport.Send(attempt, n.wireGroup, peer, m.data)
-			cancel()
-			if err != nil && ctx.Err() == nil && n.cfg.Observer != nil {
-				n.cfg.Observer.RecordSendError()
-			}
-			select {
-			case n.deliveries <- delivery{to: peer, snapshot: m.snapshot, err: err}:
-			case <-ctx.Done():
-				return
-			}
+			n.deliver(ctx, peer, m)
 		}
+	}
+}
+
+func (n *Instance) deliver(ctx context.Context, peer uint64, m outgoing) {
+	timeout, send := n.cfg.SendTimeout, func(ctx context.Context) error {
+		return n.transport.Send(ctx, n.wireGroup, peer, m.data)
+	}
+	if m.snapshot {
+		timeout = n.cfg.SnapshotSendTimeout
+	}
+	if m.image != nil {
+		send = func(ctx context.Context) error {
+			if t, ok := n.transport.(SnapshotTransport); ok {
+				return t.SendSnapshot(ctx, n.wireGroup, peer, m.data, m.image)
+			}
+			data, err := n.inlineSnapshot(ctx, m)
+			if err != nil {
+				return err
+			}
+			return n.transport.Send(ctx, n.wireGroup, peer, data)
+		}
+	}
+	attempt, cancel := context.WithTimeout(ctx, timeout)
+	err := send(attempt)
+	cancel()
+	if err != nil && ctx.Err() == nil && n.cfg.Observer != nil {
+		n.cfg.Observer.RecordSendError()
+	}
+	select {
+	case n.deliveries <- delivery{to: peer, snapshot: m.snapshot, err: err}:
+	case <-ctx.Done():
 	}
 }
 
@@ -424,19 +532,20 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: unavailable("bootstrap checkpoint is not installed")}
 		return
 	}
-	localRead := r.op == opGet || r.op == opBatchGet
+	// shortcut: static fixture only, no migration or leader changes.
+	localRead := r.op == opGet || r.op == opBatchGet || (r.op == opBucketQuery && n.cfg.ReadMode == LeaderLocal && s.RaftState == raft.StateLeader)
 	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot || r.op == opBucketQuery
-	if localRead && n.cfg.ReadMode == Local {
+	if localRead && (n.cfg.ReadMode == Local || (n.cfg.ReadMode == LeaderLocal && s.RaftState == raft.StateLeader)) {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}
 			return
 		}
-		message, err := decodeRequest(r.op, r.data)
+		message, err := decodeRequest(r.op, r.body())
 		if err != nil {
 			r.reply <- result{err: err}
 			return
 		}
-		response, err := n.execute(message)
+		response, err := n.execute(message, r.borrow)
 		r.reply <- result{message: response, err: err}
 		return
 	}
@@ -466,9 +575,12 @@ func (n *Instance) accept(r request) {
 	if read || r.change != nil || r.op.maintenance() {
 		n.pending[id].readStarted = time.Now()
 		n.raw.ReadIndex(id[:])
-	} else if err := n.raw.Propose(encodeCommand(r.op, id, r.data)); err != nil {
-		delete(n.pending, id)
-		r.reply <- result{err: errProposalDropped}
+	} else {
+		putCommandHeader(r.data, r.op, id)
+		if err := n.raw.Propose(r.data); err != nil {
+			delete(n.pending, id)
+			r.reply <- result{err: errProposalDropped}
+		}
 	}
 }
 
@@ -497,10 +609,10 @@ func (n *Instance) completeReads() {
 			n.proposeIdempotency(id, p)
 			continue
 		}
-		message, err := decodeRequest(p.op, p.data)
+		message, err := decodeRequest(p.op, p.body())
 		var response proto.Message
 		if err == nil {
-			response, err = n.execute(message)
+			response, err = n.execute(message, p.borrow)
 		}
 		p.reply <- result{message: response, err: err}
 		delete(n.pending, id)
@@ -521,14 +633,16 @@ func (n *Instance) processReady() error {
 			readStateAt = time.Now()
 		}
 		if !raft.IsEmptySnap(rd.Snapshot) {
+			n.leaderUntil = time.Time{}
 			n.observed.Store(n.snapshot(true, ""))
 			started := time.Now()
-			err := n.restoreSnapshot(rd.Snapshot.Data)
+			snap := rd.Snapshot
+			err := n.restoreSnapshot(&snap)
 			n.observe(StageRestore, started)
 			if err != nil {
 				return fmt.Errorf("restore checkpoint: %w", err)
 			}
-			if err := n.storage.ApplySnapshot(rd.Snapshot); err != nil {
+			if err := n.storage.ApplySnapshot(snap); err != nil {
 				return err
 			}
 			n.applied, n.snapshotIndex, n.lastIndex = rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Index, rd.Snapshot.Metadata.Index
@@ -552,6 +666,10 @@ func (n *Instance) processReady() error {
 		// Marshal before handing data to workers; RawNode messages must not be
 		// marshalled concurrently with subsequent Ready/Advance calls.
 		for _, m := range rd.Messages {
+			// Raft caps heartbeat Commit at peer Match. Carry the true commit in the unused Index without changing Raft's commit rule.
+			if m.Type == raftpb.MsgHeartbeat {
+				m.Index = n.raw.BasicStatus().Commit
+			}
 			data, err := m.Marshal()
 			if err != nil {
 				return err
@@ -562,8 +680,20 @@ func (n *Instance) processReady() error {
 				n.raw.ReportUnreachable(m.To)
 				continue
 			}
+			out := outgoing{data: data, snapshot: m.Type == raftpb.MsgSnap}
+			if m.Type == raftpb.MsgSnap {
+				if _, placeholder := snapshotImageID(m.Snapshot.Data); placeholder {
+					// Never send a placeholder without its exact image.
+					source := n.imageFor(m)
+					if source == nil {
+						n.raw.ReportSnapshot(m.To, raft.SnapshotFailure)
+						continue
+					}
+					out.image, out.message = source.image, m
+				}
+			}
 			select {
-			case queue <- outgoing{data: data, snapshot: m.Type == raftpb.MsgSnap}:
+			case queue <- out:
 			default:
 				n.raw.ReportUnreachable(m.To)
 				if m.Type == raftpb.MsgSnap {

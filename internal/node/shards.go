@@ -58,7 +58,7 @@ func (s *cacheServer) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetRespons
 		return nil, err
 	}
 	if route == nil {
-		return s.CacheGatewayServer.Get(ctx, r)
+		return s.n.inst.GetBorrowed(ctx, r)
 	}
 	res, err := s.n.inst.ReadBucket(ctx, &spb.Query{Route: route, Request: &spb.Query_Get{Get: r}})
 	return res.GetGet(), err
@@ -108,7 +108,7 @@ func (s *transferServer) Apply(ctx context.Context, c *spb.Control) (*spb.Result
 	return s.n.inst.ApplyBucket(ctx, &spb.Command{Request: &spb.Command_Control{Control: c}})
 }
 
-// The sender is single-threaded. Advance the scan even on a failed delivery
+// One dispatcher owns the cursor. Advance the scan even on a failed delivery
 // so a paused bucket cannot stall the other streams.
 type bucketSource struct {
 	*Node
@@ -116,9 +116,9 @@ type bucketSource struct {
 }
 
 func (s *bucketSource) Refresh() { s.agent.Refresh() }
-func (s *bucketSource) Next(ctx context.Context) (*rpb.ReplicateRequest, []string, func(context.Context) error, error) {
+func (s *bucketSource) Next(ctx context.Context, skip [partition.DefaultCount]byte) (*rpb.ReplicateRequest, []string, func(context.Context) error, error) {
 	target := s.cfg.Replication.TargetRegions[0]
-	pending, err := s.inst.ReadBucket(ctx, &spb.Query{Request: &spb.Query_Pending{Pending: &spb.Pending{Region: target, StartBucket: s.cursor}}})
+	pending, err := s.inst.ReadBucket(ctx, &spb.Query{Request: &spb.Query_Pending{Pending: &spb.Pending{Region: target, StartBucket: s.cursor, Excluded: skip[:]}}})
 	if err != nil || pending.Pending == nil {
 		return nil, nil, nil, err
 	}

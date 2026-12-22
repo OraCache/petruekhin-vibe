@@ -22,15 +22,18 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
 	gatewayv1 "github.com/OraCache/oracache/gen/gateway/v1"
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/gateway"
+	"github.com/OraCache/oracache/internal/tracing"
 	"github.com/OraCache/oracache/internal/warmup"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 const defaultStatusListen = "127.0.0.1:9466"
@@ -107,6 +110,14 @@ func main() {
 	defer stop()
 	defer stopStatus()
 
+	tp, shutdownTracing, err := tracing.Start("api-gateway", *nodeID)
+	if err != nil {
+		logger.Error("configure tracing", "error", err)
+		os.Exit(1)
+	}
+	defer shutdownTracing(logger)
+	defer tracing.Profile("api-gateway", *nodeID)()
+
 	var serveErr <-chan error
 	if *listen != "" {
 		if manifest.Generation != "" {
@@ -121,7 +132,7 @@ func main() {
 			logger.Error("client gRPC listen", "address", *listen, "error", err)
 			os.Exit(1)
 		}
-		done, stopRPC := serveGateway(listener, poller, metrics, logger)
+		done, stopRPC := serveGateway(listener, poller, metrics, logger, tp)
 		defer stopRPC()
 		serveErr = done
 		logger.Info("api-gateway client endpoint listening", "address", listener.Addr().String())
@@ -148,14 +159,16 @@ func main() {
 	}
 }
 
-func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger) (<-chan error, func()) {
-	forwarder := &gateway.Forwarder{Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
-	server := grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus())))
+func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger, tp trace.TracerProvider) (<-chan error, func()) {
+	forwarder := &gateway.Forwarder{TracerProvider: tp, Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
+	rpcMetrics := cpmetrics.CacheRPCInterceptor(metrics.Prometheus())
+	server := grpc.NewServer(gateway.WireServer(), tracing.ServerOption(tp), tracing.FlightOption(), grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(rpcMetrics))
 	gatewayv1.RegisterCacheGatewayServer(server, forwarder)
+	gateway.RegisterFront(server, forwarder, rpcMetrics)
 	if poller.Admin != nil {
 		spb.RegisterShardAdminServer(server, &gateway.ShardAdmin{Client: poller.Admin})
 	}
-	membershipv1.RegisterMembershipAdminServer(server, &gateway.MembershipForwarder{Router: poller.Router})
+	membershipv1.RegisterMembershipAdminServer(server, &gateway.MembershipForwarder{TracerProvider: tp, Router: poller.Router})
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	return done, func() {

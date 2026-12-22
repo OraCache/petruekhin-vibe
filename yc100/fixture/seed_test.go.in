@@ -1,0 +1,76 @@
+package sharding
+
+import (
+	"bytes"
+	"fmt"
+	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/store"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestFixture(t *testing.T) {
+	if fixtureKeys != 1024 {
+		t.Skip()
+	}
+	cfg := Config{Master: "a", Groups: map[string]map[string]string{}}
+	for i := range 8 {
+		id := fmt.Sprint(i)
+		cfg.Groups[id] = map[string]string{"a": "a" + id, "b": "b" + id}
+	}
+	c := testCluster(t, cfg)
+	ctx := t.Context()
+	top := c.topology.Load()
+	counts := map[string]int{}
+	for _, id := range top.Target {
+		counts[id]++
+	}
+	if len(counts) != 8 {
+		t.Fatal(counts)
+	}
+	for i := range fixtureKeys {
+		k := fmt.Sprint("bench-", i)
+		v := make([]byte, 10000)
+		copy(v, k)
+		var rev uint64
+		for _, r := range []string{"a", "b"} {
+			got, e := c.client(r).Get(ctx, &pb.GetRequest{Key: k})
+			if e != nil || got.Rev == 0 || !bytes.Equal(got.Data, v) || rev != 0 && rev != got.Rev {
+				t.Fatal(i, r, e)
+			}
+			rev = got.Rev
+		}
+	}
+	key := "bench-0"
+	resp, e := c.client("a").Put(ctx, &pb.PutRequest{Key: key, Data: []byte("changed")})
+	if e != nil || resp.Rev == 0 {
+		t.Fatal(resp, e)
+	}
+	for end := time.Now().Add(4 * time.Second); ; {
+		got, e := c.client("b").Get(ctx, &pb.GetRequest{Key: key})
+		if e == nil && got.Rev == resp.Rev && string(got.Data) == "changed" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("replication", e)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+func TestFixtureOneShard(t *testing.T) {
+	if os.Getenv("FULL_SHARD") != "yes" {
+		t.Skip()
+	}
+	s, e := store.New(store.Config{MaxVersions: 1, MaxBytes: 18000000000})
+	if e != nil {
+		t.Fatal(e)
+	}
+	start := time.Now()
+	m := NewMachine(s, &spb.Group{ShardId: "0", Region: "a", MasterRegion: "a", TargetRegion: "b"}, 200000, nil)
+	t.Log(s.Stats(), time.Since(start))
+	if s.Stats().Keys < 1200000 || m.pendingCount.Load() != 0 {
+		t.Fatal(s.Stats())
+	}
+}

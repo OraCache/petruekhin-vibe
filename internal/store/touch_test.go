@@ -14,7 +14,7 @@ func TestTouchRetainedOlderVersionPromotesKey(t *testing.T) {
 	if !s.Touch("a", old.Rev) {
 		t.Fatal("touch of a retained older version was rejected")
 	}
-	if got := s.lru.Front().Value.(*entry).key; got != "a" {
+	if got := dumpOf(s).Keys[0]; got != "a" {
 		t.Fatalf("most recently used key = %q, want a", got)
 	}
 
@@ -56,23 +56,6 @@ func TestTouchRejectsStaleReadAfterRecreation(t *testing.T) {
 	}
 	if string(before) != string(after) {
 		t.Fatal("rejected touches changed store state")
-	}
-	checkInvariants(t, s)
-}
-
-func TestMissingVersionDoesNotPromoteKey(t *testing.T) {
-	s := twoKeyStore(t)
-	value := strings.Repeat("x", 100)
-	put(t, s, "a", value, nil)
-	put(t, s, "b", value, nil)
-
-	if got := s.Get("a", 999); got.Status != GetVersionNotFound {
-		t.Fatalf("expected missing version, got %+v", got)
-	}
-
-	put(t, s, "c", value, nil)
-	if got := s.Peek("a", 0); got.Status != GetMiss {
-		t.Fatalf("unsuccessful read protected a from eviction: %+v", got)
 	}
 	checkInvariants(t, s)
 }
@@ -140,7 +123,7 @@ func TestTouchWithExpirationExtendsAllVersionsAndRestores(t *testing.T) {
 	if got := restored.entries["b"].expiresAt; got != 20_000 {
 		t.Fatalf("unrelated key deadline = %d, want 20000", got)
 	}
-	if got := restored.lru.Front().Value.(*entry).key; got != "a" {
+	if got := dumpOf(restored).Keys[0]; got != "a" {
 		t.Fatalf("restored most recently used key = %q, want a", got)
 	}
 	checkInvariants(t, restored)

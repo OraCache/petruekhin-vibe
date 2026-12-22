@@ -22,6 +22,8 @@ const (
 	Linearizable ReadMode = iota
 	// Local reads use this replica's state and may be arbitrarily stale.
 	Local
+	// LeaderLocal reads the leader’s applied state without a quorum round trip.
+	LeaderLocal
 )
 
 type Peer struct {
@@ -52,13 +54,16 @@ type Observer interface {
 
 const (
 	DefaultMaxWireBytes int64 = 2 << 30
+	peerQueue                 = 32
 	maxCommandBytes           = 63 << 20
 	wireOverhead              = 1 << 20
 )
 
 type Config struct {
-	RegionID string
-	ShardID  uint32
+	// RestartPath enables one-shot planned restarts. Empty disables disk I/O.
+	RestartPath string
+	RegionID    string
+	ShardID     uint32
 	// GroupID must uniquely identify this incarnation of the group.
 	GroupID string
 	PeerID  uint64
@@ -84,8 +89,12 @@ type Config struct {
 	// PartitionCount optionally validates the keys of protected proposals.
 	// Zero delegates validation to the caller, which can use dynamic routing.
 	PartitionCount uint32
+	// SnapshotDir stages incoming streamed images in an existing directory.
+	// Empty keeps detached in-memory decoding before Raft acceptance.
+	SnapshotDir string
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
-	// Zero selects the default (1000 applied entries).
+	// Zero selects the default (1000 applied entries). Normal checkpoints
+	// retain up to 500 preceding log entries for follower catch-up by default.
 	SnapshotEntries uint64
 	// SnapshotOnBootstrap checkpoints a prepared state machine before the first
 	// learner joins a fresh, single-voter group.
@@ -93,13 +102,25 @@ type Config struct {
 	Logger              raft.Logger
 	Observer            Observer
 	TTL                 time.Duration
+	// CompactEntries replaces the interval with a threshold including retained applied entries.
+	CompactEntries uint64
+	RetainEntries  *uint64
+}
+
+const DefaultRetainEntries uint64 = 500
+
+func (c Config) retained() uint64 {
+	if c.RetainEntries != nil {
+		return *c.RetainEntries
+	}
+	return DefaultRetainEntries
 }
 
 func (c Config) normalized() (Config, error) {
 	if c.RegionID == "" || c.GroupID == "" || c.PeerID == 0 || len(c.Peers) == 0 {
 		return c, fmt.Errorf("region, group, nonzero peer ID and peers are required")
 	}
-	if c.ReadMode != Linearizable && c.ReadMode != Local {
+	if c.ReadMode > LeaderLocal {
 		return c, fmt.Errorf("unknown read mode %d", c.ReadMode)
 	}
 	seen := make(map[uint64]bool)
@@ -143,12 +164,15 @@ func (c Config) normalized() (Config, error) {
 		c.SnapshotSendTimeout = c.SendTimeout
 	}
 	if c.MaxPending == 0 {
-		c.MaxPending = 256
+		c.MaxPending = 32768
 	}
 	if c.MaxCommandBytes == 0 {
 		c.MaxCommandBytes = 16 << 20
 	}
-	if c.SnapshotEntries == 0 {
+	if c.CompactEntries != 0 && (c.CompactEntries <= c.retained() || c.SnapshotEntries != 0) {
+		return c, fmt.Errorf("compact-entries must exceed retain-entries and cannot be combined with snapshot-entries")
+	}
+	if c.SnapshotEntries == 0 && c.CompactEntries == 0 {
 		c.SnapshotEntries = 1000
 	}
 	if c.MaxWireBytes == 0 {
@@ -257,6 +281,8 @@ type LearnerChecker interface {
 }
 
 // CheckpointStats describes the last successfully published local checkpoint.
+// Bytes is the encoded size of a Checkpoint-path snapshot; a streamed image is
+// not encoded at publication, so it is 0 there.
 type CheckpointStats struct {
 	Index                      uint64
 	Bytes                      int
@@ -286,4 +312,5 @@ type Status struct {
 	LastError          string
 	IdempotencyEnabled bool
 	IdempotencyClock   uint64 `json:",omitzero"` // replicated cutoff; distinct from the TTL clock
+	leaderUntil        time.Time
 }

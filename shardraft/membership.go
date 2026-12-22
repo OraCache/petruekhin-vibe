@@ -228,7 +228,7 @@ func (n *Instance) installPeer(peer Peer) error {
 	}
 	n.peers[peer.ID] = peer
 	if peer.ID != n.cfg.PeerID && n.outbound[peer.ID] == nil {
-		queue := make(chan outgoing, 8)
+		queue := make(chan outgoing, peerQueue)
 		n.outbound[peer.ID] = queue
 		n.startSender(peer.ID, queue)
 	}

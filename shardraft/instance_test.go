@@ -14,7 +14,10 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cache"
+	"github.com/OraCache/oracache/internal/sharding"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -136,6 +139,60 @@ func put(t *testing.T, n *shardraft.Instance, key, value string) *pb.PutResponse
 	return r
 }
 
+type stalledReplication struct {
+	*shardraft.MemoryNetwork
+	target atomic.Uint64
+}
+
+func (s *stalledReplication) Send(ctx context.Context, group string, to uint64, data []byte) error {
+	if to == s.target.Load() {
+		var m raftpb.Message
+		if err := m.Unmarshal(data); err != nil {
+			return err
+		}
+		if m.Type == raftpb.MsgApp {
+			return nil
+		}
+	}
+	return s.MemoryNetwork.Send(ctx, group, to, data)
+}
+
+func TestFollowerReadyRequiresFreshLeaderCommit(t *testing.T) {
+	net := &stalledReplication{MemoryNetwork: shardraft.NewMemoryNetwork()}
+	c := &cluster{network: net.MemoryNetwork}
+	for id := uint64(1); id <= 3; id++ {
+		n, err := shardraft.NewInstance(testConfig(id, 3), shardraft.AdaptCache(cache.New()), net)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := net.Register(n); err != nil {
+			t.Fatal(err)
+		}
+		c.nodes = append(c.nodes, n)
+		runNode(t, n)
+	}
+	leader := c.leader(t, 0)
+	follower := c.nodes[leader.Status().PeerID%3]
+	eventually(t, "initial catchup", func() bool {
+		return follower.Status().Ready && follower.Status().AppliedIndex == leader.Status().CommitIndex
+	})
+	net.target.Store(follower.Status().PeerID)
+	put(t, leader, "key", "missing")
+	eventually(t, "leader heartbeat exposes lag", func() bool { return !follower.HeartbeatStatus().Ready && !follower.Status().Ready })
+	s, _ := follower.HeartbeatState()
+	if s.Ready || s.LeaderID != leader.Status().PeerID || s.AppliedIndex != s.CommitIndex || s.CommitIndex >= leader.Status().CommitIndex {
+		t.Fatalf("stranded follower ready=%v applied=%d commit=%d leader commit=%d", s.Ready, s.AppliedIndex, s.CommitIndex, leader.Status().CommitIndex)
+	}
+	net.target.Store(0)
+	eventually(t, "catchup", func() bool {
+		return follower.HeartbeatStatus().Ready && follower.Status().AppliedIndex == leader.Status().CommitIndex
+	})
+	for _, n := range c.nodes {
+		net.Cut(s.GroupID, s.PeerID, n.Status().PeerID, true)
+	}
+	eventually(t, "disconnected", func() bool { return !follower.Status().Ready && !follower.HeartbeatStatus().Ready })
+}
+
 // TestClusterPutGetAndFailover is the executable PoC: three instances, three
 // independent caches, elections, replication, reads, failover and lost quorum.
 func TestClusterPutGetAndFailover(t *testing.T) {
@@ -203,6 +260,65 @@ func TestClusterPutGetAndFailover(t *testing.T) {
 	}
 }
 
+func TestRepeatedLongKeyFallsBackToInlineCheckpoint(t *testing.T) {
+	c := &cluster{network: shardraft.NewMemoryNetwork()}
+	for id := uint64(1); id <= 3; id++ {
+		cfg := testConfig(id, 3)
+		cfg.MaxCommandBytes, cfg.MaxWireBytes, cfg.SnapshotEntries = 1<<20, 8<<20, 512
+		cfg.ReadMode = shardraft.Local
+		data, err := store.New(store.Config{MaxVersions: 16, MaxBytes: 1 << 20, MaxValueBytes: 1024})
+		if err != nil {
+			t.Fatal(err)
+		}
+		machine := sharding.NewMachine(data, &spb.Group{GroupId: cfg.GroupID, ShardId: "0", Region: "test", MasterRegion: "test"}, 0, nil)
+		n, err := shardraft.NewInstance(cfg, machine, c.network)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.network.Register(n); err != nil {
+			t.Fatal(err)
+		}
+		c.nodes = append(c.nodes, n)
+	}
+	runNode(t, c.nodes[0])
+	runNode(t, c.nodes[1])
+	leader := c.leader(t, 0)
+	// The arena repeats the key per version; the inline checkpoint stores it once.
+	key := strings.Repeat("k", 512<<10)
+	for i := range 16 {
+		put(t, leader, key, fmt.Sprint(i))
+	}
+	for range 500 { // force peer 3 beyond the retained log tail
+		put(t, leader, "tail", "v")
+	}
+	eventually(t, "inline checkpoint", func() bool { return leader.Status().LastCheckpoint.Bytes > 0 })
+	late := c.nodes[2]
+	runNode(t, late)
+	eventually(t, "inline restore", func() bool { return late.Status().SnapshotIndex >= 512 && late.Status().Ready })
+	for rev := uint64(1); rev <= 16; rev++ {
+		got, err := late.Get(t.Context(), &pb.GetRequest{Key: key, Rev: rev})
+		if err != nil || string(got.GetData()) != fmt.Sprint(rev-1) {
+			t.Fatalf("restored revision %d: %v, %v", rev, got, err)
+		}
+	}
+}
+
+func TestLeaderLocalReadsWithoutQuorumRoundTrip(t *testing.T) {
+	c := newCluster(t, shardraft.LeaderLocal)
+	leader := c.leader(t, 0)
+	put(t, leader, "key", "value")
+	s := leader.Status()
+	for _, n := range c.nodes {
+		if n != leader {
+			c.network.Cut(s.GroupID, s.PeerID, n.Status().PeerID, true)
+		}
+	}
+	got, err := leader.GetBorrowed(context.Background(), &pb.GetRequest{Key: "key"})
+	if err != nil || string(got.GetData()) != "value" {
+		t.Fatalf("leader-local read: %v %v", got, err)
+	}
+}
+
 func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	c := newCluster(t, shardraft.Linearizable)
 	old := c.leader(t, 0)
@@ -223,10 +339,10 @@ func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	}
 	leader := c.leader(t, oldID)
 	var last *pb.PutResponse
-	for i := 0; i < 24; i++ {
+	for i := range 524 {
 		last = put(t, leader, "key", fmt.Sprintf("value-%d", i))
 	}
-	eventually(t, "leader compacted log", func() bool { return leader.Status().SnapshotIndex > old.Status().AppliedIndex })
+	eventually(t, "leader compacted log", func() bool { return leader.Status().SnapshotIndex > old.Status().AppliedIndex+500 })
 	for _, n := range c.nodes {
 		if n != old {
 			c.network.Cut(old.Status().GroupID, oldID, n.Status().PeerID, false)
@@ -235,7 +351,7 @@ func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	eventually(t, "old leader restored snapshot and caught up", func() bool {
 		backend := c.caches[oldID-1]
 		g, _ := backend.Get(context.Background(), &pb.GetRequest{Key: "key"})
-		return backend.restores.Load() > 0 && g.Rev == last.Rev && string(g.Data) == "value-23"
+		return backend.restores.Load() > 0 && g.Rev == last.Rev && string(g.Data) == "value-523"
 	})
 }
 

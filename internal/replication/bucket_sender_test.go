@@ -11,6 +11,7 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/replication/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -68,10 +69,10 @@ func (*testBucketSource) Status() shardraft.Status {
 }
 func (*testBucketSource) Refresh() {}
 
-func (s *testBucketSource) Next(context.Context) (*pb.ReplicateRequest, []string, func(context.Context) error, error) {
+func (s *testBucketSource) Next(_ context.Context, skip [partition.DefaultCount]byte) (*pb.ReplicateRequest, []string, func(context.Context) error, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.queue) == 0 {
+	if len(s.queue) == 0 || skip[partition.Of("k", partition.DefaultCount)] != 0 {
 		return nil, nil, nil, nil
 	}
 	id := s.queue[0]
@@ -180,5 +181,61 @@ func TestBucketSenderLostDeliveryAndAckResponsesDoNotLoseConcurrentPut(t *testin
 	defer receiver.mu.Unlock()
 	if receiver.applied != 2 || receiver.value != "new" || len(receiver.calls) < 3 || receiver.calls[0] != 1 || receiver.calls[1] != 1 {
 		t.Fatalf("lost update or no retry: applied=%d value=%s calls=%v", receiver.applied, receiver.value, receiver.calls)
+	}
+}
+
+type parallelSource struct {
+	testBucketSource
+	started chan int
+}
+
+func (s *parallelSource) Next(_ context.Context, skip [partition.DefaultCount]byte) (*pb.ReplicateRequest, []string, func(context.Context) error, error) {
+	for id, key := range []string{"1187", "1329"} {
+		if skip[id] != 0 {
+			continue
+		}
+		req := &pb.ReplicateRequest{Batch: &spb.EventBatch{Events: []*spb.Event{{Key: key, Sequence: 1}}}}
+		return req, []string{"test"}, func(ctx context.Context) error {
+			select {
+			case s.started <- id:
+			case <-ctx.Done():
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}, nil
+	}
+	return nil, nil, nil, nil
+}
+
+type acceptingClient struct{ pb.ReplicationServiceClient }
+
+func (acceptingClient) Replicate(context.Context, *pb.ReplicateRequest, ...grpc.CallOption) (*pb.ReplicateResponse, error) {
+	return &pb.ReplicateResponse{AppliedId: 1}, nil
+}
+func TestBucketSenderOverlapsDistinctBucketsUntilAck(t *testing.T) {
+	source := &parallelSource{started: make(chan int, 4)}
+	sender := NewBucketSender(source, nil)
+	defer sender.Close()
+	sender.clients["test"] = &bucketClient{client: acceptingClient{}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	done := make(chan struct{})
+	go func() { sender.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	seen := map[int]bool{}
+	for len(seen) < 2 {
+		select {
+		case id := <-source.started:
+			if seen[id] {
+				t.Fatal("overlapping ACK", id)
+			}
+			seen[id] = true
+		case <-ctx.Done():
+			t.Fatal("blocked by another bucket", seen)
+		}
+	}
+	select {
+	case id := <-source.started:
+		t.Fatal("duplicate", id)
+	case <-time.After(150 * time.Millisecond):
 	}
 }

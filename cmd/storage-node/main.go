@@ -1,6 +1,6 @@
 // storage-node runs one member of a single-shard Raft group with the
-// versioned in-memory LRU store. State is memory only: a stopped node must not
-// be restarted into a running group.
+// versioned in-memory LRU store. Only a successful SIGUSR2 shutdown
+// creates a restart image for reusing the same peer identity.
 package main
 
 import (
@@ -19,6 +19,7 @@ import (
 	cpb "github.com/OraCache/oracache/gen/controlplane/v1"
 	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/partition"
+	"github.com/OraCache/oracache/internal/tracing"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -75,7 +76,7 @@ func main() {
 	flag.StringVar(&cfg.RaftAddr, "raft-listen", "127.0.0.1:28191", "Raft HTTP transport listen address")
 	flag.StringVar(&cfg.CPAddr, "cp-addr", "", "Control Plane gRPC address; empty disables heartbeats")
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", 0, "CP heartbeat interval (zero follows the Control Plane hint)")
-	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex) or local (possibly stale)")
+	flag.StringVar(&readMode, "read-mode", "leader-local", "leader-local (possibly stale), linearizable (leader ReadIndex) or local (any ready replica)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
 	flag.DurationVar(&cfg.TTL, "ttl", 0, "sliding key TTL in the master region (defaults to "+node.DefaultTTL.String()+")")
@@ -83,6 +84,9 @@ func main() {
 	flag.DurationVar(&cfg.TickInterval, "tick", 0, "Raft tick (0: default 100ms)")
 	flag.IntVar(&cfg.ElectionTicks, "election-ticks", 0, "Raft election ticks (0: default 10)")
 	flag.DurationVar(&cfg.RequestTimeout, "raft-request-timeout", 0, "timeout for Raft requests including membership changes (0: default 5s)")
+	flag.IntVar(&cfg.ReplicationParallelism, "replication-parallelism", 4, "maximum concurrent outbox buckets per sender (0: default 4)")
+	cfg.RetainEntries = flag.Uint64("retain-entries", shardraft.DefaultRetainEntries, "applied Raft entries to keep after compaction")
+	flag.Uint64Var(&cfg.CompactEntries, "compact-entries", 0, "trigger checkpoint at this many applied log entries including retained tail; replaces snapshot-entries")
 	flag.Uint64Var(&cfg.SnapshotEntries, "snapshot-entries", 0, "applied entries between snapshots (0: default)")
 	flag.DurationVar(&cfg.SnapshotSendTimeout, "raft-snapshot-timeout", 0, "timeout for sending a Raft snapshot (0: use the normal Raft send timeout)")
 	flag.Func("replication-target-region", "enable outgoing replication to this region (repeat for every target)", func(region string) error {
@@ -96,13 +100,30 @@ func main() {
 	flag.IntVar(&cfg.Replication.ReadLagLimit, "replication-read-lag-limit", 0, "unacknowledged changes that suspend replica reads (0: half the outbox limit, at least 1)")
 	flag.BoolVar(&cfg.Idempotency.Enabled, "idempotency-v1", false, "opt this member into Raft Group idempotency_v1")
 	flag.Int64Var(&cfg.Idempotency.MaxBytes, "idempotency-max-bytes", 0, "replicated idempotency registry budget (0: 8 MiB)")
+	storage := flag.String("snapshot-storage", "memory", "incoming Raft snapshot staging: memory or disk")
+	dir := flag.String("snapshot-dir", ".", "temporary directory for incoming disk snapshots")
+	flag.StringVar(&cfg.RestartPath, "restart-path", "", "unique one-shot state file; SIGUSR2 saves, other stops block reuse (default disabled)")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
 		os.Exit(2)
 	}
 	cfg.Peers = peers
+	switch *storage {
+	case "memory":
+	case "disk":
+		if *dir == "" {
+			fmt.Fprintln(os.Stderr, "disk requires -snapshot-dir")
+			os.Exit(2)
+		}
+		cfg.SnapshotDir = *dir
+	default:
+		fmt.Fprintln(os.Stderr, "unknown -snapshot-storage")
+		os.Exit(2)
+	}
 	switch readMode {
+	case "leader-local":
+		cfg.ReadMode = shardraft.LeaderLocal
 	case "linearizable":
 		cfg.ReadMode = shardraft.Linearizable
 	case "local":
@@ -115,7 +136,6 @@ func main() {
 	cfg.Logger = logger
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if cfg.CPAddr != "" {
 		initial, err := initialShards(ctx, cfg.CPAddr, cfg.NodeID)
 		if err != nil {
@@ -124,12 +144,55 @@ func main() {
 		}
 		cfg.BucketRouting, cfg.InitialShards = initial > 0, initial
 	}
+	stop()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGUSR2)
+	defer signal.Stop(signals)
+	{
+		tp, shutdownTracing, err := tracing.Start("storage-node", cfg.NodeID)
+		if err != nil {
+			logger.Error("configure tracing", "error", err)
+			os.Exit(1)
+		}
+		cfg.TracerProvider = tp
+		defer shutdownTracing(logger)
+		defer tracing.Profile("storage-node", cfg.NodeID)()
+	}
 	n, err := node.New(cfg)
 	if err != nil {
 		logger.Error("configure node", "error", err)
 		os.Exit(2)
 	}
-	if err := n.Run(ctx); err != nil {
+	done := make(chan error, 1)
+	go func() { done <- n.Run(context.Background()) }()
+	var sig os.Signal
+loop:
+	for {
+		select {
+		case err = <-done:
+			sig = nil
+			break loop
+		case sig = <-signals:
+			if sig == syscall.SIGUSR2 && cfg.RestartPath == "" {
+				logger.Warn("ignoring SIGUSR2 without --restart-path")
+				continue
+			}
+			break loop
+		}
+	}
+	if sig != nil {
+		// Drain gRPC before stopping Raft; export only once the owner has exited.
+		n.Close()
+		err = <-done
+		if err == nil && sig == syscall.SIGUSR2 {
+			logger.Info("saving restart state", "path", cfg.RestartPath)
+			err = n.SaveRestart()
+			if err == nil {
+				logger.Info("restart state saved", "path", cfg.RestartPath)
+			}
+		}
+	}
+	if err != nil {
 		logger.Error("node stopped", "error", err)
 		os.Exit(1)
 	}

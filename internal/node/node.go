@@ -35,10 +35,12 @@ import (
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/sharding"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/tracing"
 	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/internal/warmup"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -89,14 +91,20 @@ type Config struct {
 	TTL                 time.Duration
 
 	// Zero values select shardraft defaults.
-	TickInterval        time.Duration
-	ElectionTicks       int
-	RequestTimeout      time.Duration
-	SnapshotEntries     uint64
-	MaxRaftWireBytes    int64
-	SnapshotSendTimeout time.Duration
+	TickInterval           time.Duration
+	ElectionTicks          int
+	RequestTimeout         time.Duration
+	SnapshotEntries        uint64
+	MaxRaftWireBytes       int64
+	SnapshotSendTimeout    time.Duration
+	ReplicationParallelism int
+	CompactEntries         uint64
+	RetainEntries          *uint64
+	SnapshotDir            string
+	RestartPath            string
 
-	Logger *slog.Logger
+	Logger         *slog.Logger
+	TracerProvider trace.TracerProvider
 }
 
 // Node is one storage-node module. Create with New, run with Run.
@@ -128,14 +136,17 @@ type Node struct {
 // New validates the configuration, binds the listeners and builds the store and
 // the Raft instance. It starts no goroutines; call Run.
 func New(cfg Config) (*Node, error) {
+	if cfg.ReplicationParallelism < 0 || cfg.ReplicationParallelism > int(partition.DefaultCount) {
+		return nil, fmt.Errorf("replication parallelism must be between 0 and %d", partition.DefaultCount)
+	}
 	if cfg.NodeID == "" || cfg.Region == "" || cfg.GroupID == "" {
 		return nil, errors.New("node: node ID, region and group ID are required")
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable {
-		return nil, errors.New("node: Control Plane integration requires linearizable reads")
+	if cfg.CPAddr != "" && cfg.ReadMode == shardraft.Local {
+		return nil, errors.New("node: Control Plane integration requires leader reads")
 	}
 	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
@@ -251,7 +262,8 @@ func New(cfg Config) (*Node, error) {
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
-		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
+		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, CompactEntries: cfg.CompactEntries, RetainEntries: cfg.RetainEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
+		SnapshotDir: cfg.SnapshotDir, RestartPath: cfg.RestartPath,
 		IdempotencyPolicy: policy, IdempotencyBytes: registryBytes,
 		SnapshotOnBootstrap: bootstrap,
 		SnapshotSendTimeout: cfg.SnapshotSendTimeout,
@@ -343,13 +355,15 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
-		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
+	// Direct GET borrows arena bytes until gRPC marshals them; interceptors must not mutate or retain responses.
+	rpcMetrics := cpmetrics.CacheRPCInterceptor(metrics.Prometheus())
+	n.grpcSrv = grpc.NewServer(tracing.ServerOption(cfg.TracerProvider), tracing.FlightOption(), grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
+		rpcMetrics, n.requireCacheRoute, n.identifyProtectedResult,
 	))
-	gateway := shardraft.GatewayServer(n.inst)
+	gateway := &cacheServer{CacheGatewayServer: shardraft.GatewayServer(n.inst), n: n}
 	if cfg.BucketRouting {
 		bpb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
-		gateway = &cacheServer{CacheGatewayServer: gateway, n: n}
+		registerBench(n.grpcSrv, gateway, rpcMetrics)
 	}
 	pb.RegisterCacheGatewayServer(n.grpcSrv, gateway)
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
@@ -363,7 +377,9 @@ func New(cfg Config) (*Node, error) {
 	}
 	for _, target := range rc.TargetRegions {
 		if cfg.BucketRouting {
-			n.senders = append(n.senders, replication.NewBucketSender(&bucketSource{Node: n}, n.log))
+			sender := replication.NewBucketSender(&bucketSource{Node: n}, n.log)
+			sender.Parallelism = cfg.ReplicationParallelism
+			n.senders = append(n.senders, sender)
 			continue
 		}
 		sender, err := replication.NewSender(
@@ -472,7 +488,7 @@ func protoRole(role string) controlplanev1.RaftRole {
 
 // Run serves until ctx is cancelled or the Raft instance fails fatally, then
 // shuts everything down. It returns the fatal error, if any. Run may be called
-// once; a stopped node is never restarted into the group (no persistence).
+// once. SaveRestart requires a successful return from Run.
 func (n *Node) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -538,6 +554,9 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 	return runErr
 }
+
+// SaveRestart writes the stopped peer's state for one planned restart.
+func (n *Node) SaveRestart() error { return n.inst.SaveRestart() }
 
 // Close stops the node; it is safe to call concurrently with Run and repeatedly.
 func (n *Node) Close() { n.shutdown() }

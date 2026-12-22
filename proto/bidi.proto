@@ -1,0 +1,9 @@
+syntax="proto3";
+package bench;
+option go_package="github.com/OraCache/oracache/internal/bidi";
+import "cache/gateway.proto";
+message Req {uint64 id=1;bytes route=2;int64 deadline=3;gateway.v1.GetRequest get=4;gateway.v1.PutRequest put=5;}
+message Resp {uint64 id=1;int32 code=2;string err=3;gateway.v1.GetResponse get=4;gateway.v1.PutResponse put=5;}
+message Requests { repeated Req items=1; }
+message Replies { repeated Resp items=1; }
+service Pipe { rpc Run(stream Requests) returns(stream Replies); }

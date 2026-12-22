@@ -26,6 +26,9 @@ func (m *machine) pending(q *spb.Pending) (*spb.Result, error) {
 	}
 	for i := range count {
 		id := (q.StartBucket + i) % count
+		if int(id) < len(q.Excluded) && q.Excluded[id] != 0 {
+			continue
+		}
 		b, err := m.liveBucket(id)
 		if err != nil || len(b.stream.Pending) == 0 {
 			continue
@@ -105,16 +108,16 @@ func (m *machine) projectEvent(id uint32, p streamProjection, e *spb.Event) (str
 	// grows to ten bytes in both the event and the stream header.
 	if !e.Delete {
 		del := &spb.Event{StreamId: e.StreamId, Sequence: math.MaxUint64, Key: e.Key, Rev: e.Rev, Delete: true}
-		if pendingSize(del)+streamHeaderSize(b.stream, math.MaxUint64) > outboxBytes {
+		if pendingSize(del)+streamHeaderSize(b.stream, math.MaxUint64) > m.bucketBudget() {
 			return p, status.Error(codes.ResourceExhausted, "key too large for replicated deletion")
 		}
 	}
 	p.bytes += pendingSize(e)
 	size := p.bytes + streamHeaderSize(b.stream, p.sequence)
-	if size > outboxBytes {
+	if size > m.bucketBudget() {
 		return p, status.Error(codes.ResourceExhausted, "event batch exceeds bucket outbox limit")
 	}
-	if size+b.pendingBytes > outboxBytes {
+	if size+b.pendingBytes > m.bucketBudget() {
 		return p, waitForOutbox
 	}
 	return p, nil

@@ -1,0 +1,108 @@
+---
+- name: Bootstrap a fresh in-memory cluster only
+  hosts: all
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  vars:
+    binaries:
+      control: cp-api
+      storage: storage-node
+      gateways: api-gateway
+      generators: ycbench
+    binary: "{{ binaries[group_names | first] }}"
+  tasks:
+    - name: Require the full topology and local artifacts
+      run_once: true
+      assert:
+        that:
+          - groups.control == ['cp']
+          - groups.storage | select('match', '^[ab]-[0-7]-[123]$') | list | length == 48
+          - groups.gateways | select('match', '^gw[2-5]?-[ab]$') | list | length == 10
+          - groups.generators | select('match', '^load[2-5]?-[ab]$') | list | length == 10
+          - ansible_play_hosts_all | length == 69
+          - ansible_play_hosts_all | map('extract', hostvars, 'private_ip') | unique | length == 69
+          - (playbook_dir ~ '/bin/' ~ item) is file
+          - (playbook_dir ~ '/nodes.json') is file
+      loop: "{{ binaries.values() | list }}"
+
+    - wait_for_connection:
+        timeout: 120
+
+    - name: Never bootstrap a stopped peer into an existing group
+      stat:
+        path: /etc/systemd/system/oracache.service
+      register: unit
+      failed_when: unit.stat.exists
+
+    - file:
+        path: /opt/oracache
+        state: directory
+        mode: '0755'
+
+    - copy:
+        src: bin/{{ binary }}
+        dest: /opt/oracache/{{ binary }}
+        mode: '0755'
+
+    - copy:
+        src: nodes.json
+        dest: /opt/oracache/nodes.json
+        mode: '0644'
+      when: inventory_hostname in groups.generators
+
+    - template:
+        src: cp.json.j2
+        dest: /opt/oracache/cp.json
+        mode: '0644'
+      when: inventory_hostname == 'cp'
+
+    - template:
+        src: oracache.service.j2
+        dest: /etc/systemd/system/oracache.service
+        mode: '0644'
+      when: inventory_hostname not in groups.generators
+
+    - name: Start control plane
+      systemd_service: &start
+        name: oracache.service
+        daemon_reload: true
+        state: started
+      when: inventory_hostname == 'cp'
+
+    - name: Wait for control plane
+      uri:
+        url: http://{{ private_ip }}:9464/healthz
+        use_proxy: false
+        timeout: 3
+      register: health
+      until: health.status == 200
+      retries: 30
+      delay: 1
+      when: inventory_hostname == 'cp'
+
+    - name: Start all peers and gateways before waiting for quorum
+      systemd_service: *start
+      when: inventory_hostname in groups.storage + groups.gateways
+
+    - name: Wait for each replica to see a leader
+      uri:
+        url: http://{{ private_ip }}:28191/status
+        use_proxy: false
+        timeout: 3
+      register: raft
+      until: raft.status == 200 and raft.json.Ready and raft.json.LeaderID | int > 0
+      retries: 45
+      delay: 2
+      when: inventory_hostname in groups.storage
+
+    - name: Wait for gateways to load routes
+      uri:
+        url: http://{{ private_ip }}:9466/healthz
+        use_proxy: false
+        timeout: 3
+      register: gateway
+      until: gateway.status == 200
+      retries: 30
+      delay: 1
+      when: inventory_hostname in groups.gateways

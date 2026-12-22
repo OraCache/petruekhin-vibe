@@ -1,0 +1,10 @@
+.venv
+__pycache__/
+work/
+*.tfvars*
+*.tfstate*
+*.plan
+.terraform/
+id_ed25519*
+*.pem
+*.json

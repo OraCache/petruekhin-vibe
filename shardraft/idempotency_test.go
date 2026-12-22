@@ -11,6 +11,39 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestTTLFramePreservesIdempotency(t *testing.T) {
+	n := Instance{cfg: Config{TTL: time.Minute, MaxCommandBytes: 1024}}
+	put := &pb.PutRequest{Key: "key", Data: []byte("value"), IdempotencyKey: new("retry")}
+	frame, framed, err := frameRequest(opPut, put, n.cfg.MaxCommandBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := n.prepareTTLWrite(request{op: opPut, data: frame, framed: framed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putCommandHeader(r.data, r.op, requestID{})
+	msg, err := decodeRequest(r.op, r.body())
+	if err != nil || r.op != opPutWithExpiration || !proto.Equal(idempotencyRequest(msg).(*pb.PutRequest), put) {
+		t.Fatalf("TTL proposal: %v, %v", msg, err)
+	}
+}
+
+func TestIdempotencyImageMetadata(t *testing.T) {
+	n := Instance{cfg: Config{IdempotencyPolicy: "policy"}, idempotencyEnabled: true, idempotencyClock: 7,
+		peers: map[uint64]Peer{}, removed: map[uint64]bool{}, operations: map[string]membershipRecord{}}
+	meta := n.registry()
+	meta.Image = &imageRef{ID: strings.Repeat("a", 32)}
+	data, err := frameSnapshotMeta(meta, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := parseSnapshot(data)
+	if err != nil || got.Version != 2 || got.IdempotencyPolicy != "policy" || got.IdempotencyClock != 7 || got.Image == nil {
+		t.Fatalf("snapshot metadata: %+v, %v", got, err)
+	}
+}
+
 func TestValidateMutationIdempotencyFields(t *testing.T) {
 	for _, tt := range []struct {
 		name string

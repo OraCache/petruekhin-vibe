@@ -11,6 +11,8 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	"github.com/OraCache/oracache/internal/tracing"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -35,6 +37,7 @@ import (
 //   - Total work is bounded by MaxAttempts and one overall Timeout. CP is never
 //     contacted on the request path and assignments are never rewritten.
 type Forwarder struct {
+	pipes map[*grpc.ClientConn]*streamCl
 	pb.UnimplementedCacheGatewayServer
 
 	Router *Router
@@ -49,6 +52,7 @@ type Forwarder struct {
 	Metrics        *Metrics
 	OnRouteChange  func() // schedules a background refresh for a new leader or bucket owner
 	waiting        atomic.Int32
+	TracerProvider trace.TracerProvider
 
 	mu        sync.Mutex
 	conns     map[string]*grpc.ClientConn
@@ -63,6 +67,7 @@ func (f *Forwarder) Close() {
 		_ = c.Close()
 	}
 	f.conns = nil
+	f.pipes = nil
 }
 
 func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
@@ -72,11 +77,11 @@ func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c := f.conns[addr]; c != nil {
-		return pb.NewCacheGatewayClient(c), nil
+		return f.wrap(c)
 	}
-	c, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+	c, err := grpc.NewClient(addr, wireClient(), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDisableServiceConfig(),
-		grpc.WithDisableRetry(),
+		tracing.ClientOption(f.TracerProvider), grpc.WithDisableRetry(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20)))
 	if err != nil {
 		return nil, err
@@ -85,7 +90,7 @@ func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
 		f.conns = map[string]*grpc.ClientConn{}
 	}
 	f.conns[addr] = c
-	return pb.NewCacheGatewayClient(c), nil
+	return f.wrap(c)
 }
 
 func (f *Forwarder) logger() *slog.Logger {
@@ -301,7 +306,7 @@ func (f *Forwarder) forwardKey(parent context.Context, key string, write, localO
 		}
 		if !queued {
 			defer f.waiting.Add(-1)
-			if f.waiting.Add(1) > 256 {
+			if f.waiting.Add(1) > 32768 {
 				return status.Error(codes.ResourceExhausted, "gateway switch queue full")
 			}
 			queued = true

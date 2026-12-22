@@ -292,3 +292,29 @@ func TestPendingBatchFreesSpaceAcrossKeys(t *testing.T) {
 		t.Fatal("replica diverged")
 	}
 }
+
+func TestPendingSkipsInFlightBeforeClone(t *testing.T) {
+	m, _ := streamPair(t, store.Config{MaxBytes: 20000}, 0)
+	putEvent(t, m, "1187", []byte("a"))
+	putEvent(t, m, "1329", []byte("b"))
+	q := &spb.Pending{Region: "b", Excluded: []byte{1, 0}}
+	p, e := m.pending(q)
+	if e != nil || p.Pending.Events[0].Key != "1329" {
+		t.Fatal(p, e)
+	}
+	q.Excluded[1] = 1
+	p, e = m.pending(q)
+	if e != nil || p.Pending != nil {
+		t.Fatal(p, e)
+	}
+}
+
+func TestYCBucketHeadroom(t *testing.T) {
+	m, _ := streamPair(t, store.Config{MaxBytes: 18000000000, MaxVersions: 1}, 200000)
+	if err := m.ValidateCheckpointBudget((26 << 30) - (2 << 20)); err != nil {
+		t.Fatal(err)
+	}
+	if m.bucketBudget() < 12<<20 || m.bucketBudget() >= 16<<20 {
+		t.Fatal(m.bucketBudget())
+	}
+}
