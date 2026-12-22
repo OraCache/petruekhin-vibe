@@ -16,6 +16,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
 )
 
 // Start enables batched OTLP/gRPC export only when an endpoint is configured.
@@ -58,6 +59,51 @@ func ClientOption(tp trace.TracerProvider) grpc.DialOption {
 	if tp == nil {
 		return grpc.EmptyDialOption{}
 	}
-	return grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tp),
-		otelgrpc.WithPropagators(propagation.TraceContext{}), otelgrpc.WithMeterProvider(noop.NewMeterProvider())))
+	handler := otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tp),
+		otelgrpc.WithPropagators(propagation.TraceContext{}), otelgrpc.WithMeterProvider(noop.NewMeterProvider()))
+	return grpc.WithStatsHandler(storageStats{handler})
+}
+
+type storageStats struct{ stats.Handler }
+type storageAttempt struct{}
+
+func (h storageStats) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	ctx = h.Handler.TagRPC(ctx, info)
+	// Only the unary cache service, not the shared bidi pipe or membership RPCs.
+	span := trace.SpanFromContext(ctx)
+	if !span.SpanContext().IsSampled() || !strings.HasPrefix(info.FullMethodName, "/gateway.v1.CacheGateway/") {
+		return ctx
+	}
+	if info.NameResolutionDelay {
+		// Initial resolution precedes TagRPC; grpc-go only exposes a flag.
+		span.SetAttributes(attribute.Bool("grpc.name_resolution_delayed", true))
+	}
+	return context.WithValue(ctx, storageAttempt{}, span)
+}
+
+func (h storageStats) HandleRPC(ctx context.Context, event stats.RPCStats) {
+	if span, ok := ctx.Value(storageAttempt{}).(trace.Span); ok {
+		switch e := event.(type) {
+		case *stats.Begin:
+			span.AddEvent("grpc.begin", trace.WithAttributes(attribute.Bool("grpc.transparent_retry", e.IsTransparentRetryAttempt)))
+		case *stats.DelayedPickComplete:
+			span.AddEvent("grpc.delayed_pick_complete")
+		case *stats.OutHeader:
+			// Includes transport pick and stream quota wait; not a socket write.
+			span.AddEvent("grpc.out_header")
+		case *stats.OutPayload:
+			// After marshal and transport enqueue, not flush.
+			span.AddEvent("grpc.out_payload", trace.WithTimestamp(e.SentTime))
+		case *stats.InHeader:
+			span.AddEvent("grpc.in_header")
+		case *stats.InPayload:
+			span.AddEvent("grpc.in_payload", trace.WithTimestamp(e.RecvTime))
+		case *stats.InTrailer:
+			// Transport reader can observe trailers before the caller decodes the payload.
+			span.AddEvent("grpc.in_trailer")
+		case *stats.End:
+			span.AddEvent("grpc.end", trace.WithTimestamp(e.EndTime))
+		}
+	}
+	h.Handler.HandleRPC(ctx, event) // otelgrpc closes this attempt on End.
 }

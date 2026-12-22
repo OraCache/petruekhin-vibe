@@ -171,6 +171,26 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	if err != nil || string(read.GetData()) != "before" || read.GetServedBy().GetInstance() != newLeader {
 		t.Fatalf("strict read after failover: %v, %v; want %s", read, err, newLeader)
 	}
+	// The last client attempt completed the GET, even if earlier routes failed.
+	var get trace.ReadOnlySpan
+	for _, span := range spans.Ended() {
+		if span.SpanKind() == oteltrace.SpanKindClient && span.Name() == gatewayv1.CacheGateway_Get_FullMethodName[1:] {
+			get = span
+		}
+	}
+	if get == nil {
+		t.Fatal("missing downstream GET span")
+	}
+	seen := map[string]bool{}
+	for _, event := range get.Events() {
+		t.Logf("GET %s +%s", event.Name, event.Time.Sub(get.StartTime()))
+		seen[event.Name] = true
+	}
+	for _, name := range []string{"grpc.begin", "grpc.out_header", "grpc.out_payload", "grpc.in_header", "grpc.in_payload", "grpc.in_trailer", "grpc.end"} {
+		if !seen[name] {
+			t.Errorf("missing GET event %s", name)
+		}
+	}
 	next, err := client.Put(ctx, &gatewayv1.PutRequest{Key: key, Data: []byte("after"), ExpectedRev: &seed.Rev})
 	if err != nil || next.GetStatus() != gatewayv1.PutStatus_PUT_STATUS_OK || next.GetRev() <= seed.GetRev() || next.GetServedBy().GetInstance() != newLeader {
 		t.Fatalf("PUT through the recovered route during CP outage: %v, %v; want %s", next, err, newLeader)
