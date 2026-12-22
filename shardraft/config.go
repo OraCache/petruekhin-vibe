@@ -47,6 +47,8 @@ const (
 
 // Observer observes execution without changing Raft decisions. Methods must
 // return promptly and be safe to call on the owner loop or transport workers.
+// An observer may also implement RecordSnapshotSendError() for the subset of
+// send errors that occurred while sending snapshots.
 type Observer interface {
 	ObserveDuration(TimingStage, time.Duration)
 	RecordSendError()
@@ -77,7 +79,8 @@ type Config struct {
 	HeartbeatTicks int
 	RequestTimeout time.Duration
 	SendTimeout    time.Duration
-	// SnapshotSendTimeout bounds outgoing MsgSnap transfers. Zero uses SendTimeout.
+	// SnapshotSendTimeout bounds outgoing MsgSnap transfers (zero uses SendTimeout)
+	// and can extend the incoming stream budget beyond 60*SendTimeout.
 	SnapshotSendTimeout time.Duration
 	MaxPending          int
 	MaxCommandBytes     int

@@ -233,7 +233,7 @@ func New(cfg Config) (*Node, error) {
 			return nil, fmt.Errorf("node: restore bootstrap snapshot: %w", err)
 		}
 	}
-	n.httpCli = &http.Client{Timeout: max(2*time.Second, cfg.SnapshotSendTimeout)}
+	n.httpCli = &http.Client{Timeout: 2 * time.Second}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
 		return nil, err

@@ -22,9 +22,8 @@ type HTTPTransport struct {
 	mu        sync.RWMutex
 	addresses map[uint64]string
 	client    *http.Client
-	// stream sends snapshot bodies. It is client without its overall Timeout,
-	// which would cut a long body; the caller's context bounds the transfer.
-	stream *http.Client
+	// Snapshot transfers are bounded by the caller's context, not Client.Timeout.
+	snapshotClient *http.Client
 }
 
 const snapshotHeader = "X-Oracache-Raft-Snapshot"
@@ -72,9 +71,9 @@ func NewHTTPTransport(addresses map[uint64]string, client *http.Client) (*HTTPTr
 	if client == nil {
 		client = &http.Client{}
 	}
-	stream := *client
-	stream.Timeout = 0
-	return &HTTPTransport{addresses: copyOfAddresses, client: client, stream: &stream}, nil
+	snapshotClient := *client
+	snapshotClient.Timeout = 0
+	return &HTTPTransport{addresses: copyOfAddresses, client: client, snapshotClient: &snapshotClient}, nil
 }
 
 // SendSnapshot posts the metadata-only message and streams the image. No
@@ -99,7 +98,7 @@ func (t *HTTPTransport) SendSnapshot(ctx context.Context, group string, to uint6
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Oracache-Raft-Group", group)
 	req.Header.Set(snapshotHeader, "1")
-	response, err := t.stream.Do(req)
+	response, err := t.snapshotClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -112,6 +111,10 @@ func (t *HTTPTransport) SendSnapshot(ctx context.Context, group string, to uint6
 }
 
 func (t *HTTPTransport) Send(ctx context.Context, group string, to uint64, data []byte) error {
+	return t.send(ctx, group, to, data, t.client)
+}
+
+func (t *HTTPTransport) send(ctx context.Context, group string, to uint64, data []byte, client *http.Client) error {
 	t.mu.RLock()
 	address, exists := t.addresses[to]
 	t.mu.RUnlock()
@@ -124,7 +127,7 @@ func (t *HTTPTransport) Send(ctx context.Context, group string, to uint64, data 
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set(raftGroupHeader, group)
-	response, err := t.client.Do(req)
+	response, err := client.Do(req)
 	if err != nil {
 		return err
 	}

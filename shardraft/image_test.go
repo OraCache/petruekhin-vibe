@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"sync"
@@ -412,6 +414,69 @@ func TestSnapshotDeliveryStreamsOrFallsBackToSelfContainedMessage(t *testing.T) 
 	}
 }
 
+func TestHTTPSnapshotTransferOutlivesOrdinaryTimeouts(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		name := "inline"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newReceiver(t, func(c *Config) {
+				c.SendTimeout = 2 * time.Millisecond // old receiver budget: 120 ms
+				c.SnapshotSendTimeout = 3 * time.Second
+				c.SnapshotDir = t.TempDir()
+			})
+			handler := r.n.RaftHandler()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if !stream {
+					time.Sleep(300 * time.Millisecond)
+				}
+				handler.ServeHTTP(w, req)
+			}))
+			defer srv.Close()
+			tr, err := NewHTTPTransport(map[uint64]string{3: srv.URL}, &http.Client{Timeout: 50 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := &Instance{cfg: r.n.cfg, wireGroup: r.n.wireGroup, transport: tr, deliveries: make(chan delivery, 1)}
+			msg := placeholder(t, testImageID, 10, 2)
+			image := fakeImage{[]byte("GOOD-image")}
+			out := outgoing{snapshot: true, message: msg}
+			if stream {
+				out.image = delayedImage{image}
+				out.data, err = msg.Marshal()
+			} else {
+				checkpoint, checkpointErr := cache.New().Checkpoint()
+				if checkpointErr != nil {
+					t.Fatal(checkpointErr)
+				}
+				out.data, err = n.inlineSnapshot(t.Context(), outgoing{message: msg, image: fakeImage{checkpoint}})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.deliver(t.Context(), 3, out)
+			if d := <-n.deliveries; d.err != nil {
+				t.Fatal(d.err)
+			}
+			eventually(t, "snapshot install", func() bool { return r.n.Status().SnapshotIndex == 10 })
+		})
+	}
+}
+
+type delayedImage struct{ SnapshotImage }
+
+func (i delayedImage) WriteImage(ctx context.Context, w io.Writer) error {
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return i.SnapshotImage.WriteImage(ctx, w)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type sizedImage struct{ size int64 }
 
 func (i sizedImage) Size() (int64, error)                        { return i.size, nil }
@@ -475,6 +540,14 @@ type configuredImageMachine struct{ *fakeMachine }
 
 func (configuredImageMachine) RaftConfig() string { return "settings" }
 
+type sendErrorObserver struct {
+	Observer
+	total, snapshots int
+}
+
+func (o *sendErrorObserver) RecordSendError()         { o.total++ }
+func (o *sendErrorObserver) RecordSnapshotSendError() { o.snapshots++ }
+
 func TestStreamUsesWireGroupAndRespectsLogicalCut(t *testing.T) {
 	network := NewMemoryNetwork()
 	cfg := Config{RegionID: "r", GroupID: "g", PeerID: 3, Peers: []Peer{{ID: 1}, {ID: 2}, {ID: 3}}}
@@ -491,6 +564,8 @@ func TestStreamUsesWireGroupAndRespectsLogicalCut(t *testing.T) {
 	msg := placeholder(t, testImageID, 10, 2)
 	data, _ := msg.Marshal()
 	sender := Instance{cfg: receiver.cfg, wireGroup: receiver.wireGroup, transport: network, deliveries: make(chan delivery, 1)}
+	observer := &sendErrorObserver{}
+	sender.cfg.Observer = observer
 	send := func() error {
 		sender.deliver(t.Context(), 3, outgoing{data: data, snapshot: true, image: fakeImage{[]byte("GOOD-image")}, message: msg})
 		return (<-sender.deliveries).err
@@ -499,9 +574,16 @@ func TestStreamUsesWireGroupAndRespectsLogicalCut(t *testing.T) {
 	if send() == nil {
 		t.Fatal("snapshot crossed cut")
 	}
+	sender.deliver(t.Context(), 4, outgoing{}) // peer does not exist
+	if d := <-sender.deliveries; d.err == nil {
+		t.Fatal("send to missing peer succeeded")
+	}
 	network.Cut(cfg.GroupID, 1, 3, false)
 	if err := send(); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "stream delivered", func() bool { return receiver.Status().SnapshotIndex == 10 })
+	if observer.total != 2 || observer.snapshots != 1 {
+		t.Fatalf("send errors total=%d snapshots=%d, want 2 and 1", observer.total, observer.snapshots)
+	}
 }

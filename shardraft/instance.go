@@ -501,12 +501,19 @@ func (n *Instance) deliver(ctx context.Context, peer uint64, m outgoing) {
 			}
 			return n.transport.Send(ctx, n.wireGroup, peer, data)
 		}
+	} else if t, ok := n.transport.(*HTTPTransport); m.snapshot && ok {
+		send = func(ctx context.Context) error {
+			return t.send(ctx, n.wireGroup, peer, m.data, t.snapshotClient)
+		}
 	}
 	attempt, cancel := context.WithTimeout(ctx, timeout)
 	err := send(attempt)
 	cancel()
 	if err != nil && ctx.Err() == nil && n.cfg.Observer != nil {
 		n.cfg.Observer.RecordSendError()
+		if o, ok := n.cfg.Observer.(interface{ RecordSnapshotSendError() }); m.snapshot && ok {
+			o.RecordSnapshotSendError()
+		}
 	}
 	select {
 	case n.deliveries <- delivery{to: peer, snapshot: m.snapshot, err: err}:

@@ -180,7 +180,9 @@ func sameSnapshot(a, b raftpb.SnapshotMetadata) bool {
 }
 
 // snapshotTimeout bounds incoming image transfers.
-func (n *Instance) snapshotTimeout() time.Duration { return 60 * n.cfg.SendTimeout }
+func (n *Instance) snapshotTimeout() time.Duration {
+	return max(60*n.cfg.SendTimeout, n.cfg.SnapshotSendTimeout)
+}
 
 // The immutable image needs no background encoding before publication.
 func (n *Instance) publishImage(machine imageStateMachine, r checkpointResult, meta snapshotMetadata) error {
