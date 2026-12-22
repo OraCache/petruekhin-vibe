@@ -5,7 +5,7 @@ import (
 	"sync"
 )
 
-const DefaultBufferCapacity = 4096
+const DefaultBufferCapacity = 65_536
 
 type ReadEvent struct {
 	Key         string
