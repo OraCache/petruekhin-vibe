@@ -36,7 +36,13 @@ ExecStart=/opt/oracache/storage-node --node-id={{ inventory_hostname }} --peer-i
   --cp-addr={{ hostvars.cp.private_ip }}:28081 --heartbeat-interval=1s \
   --grpc-listen={{ private_ip }}:28091 --raft-listen={{ private_ip }}:28191 \
   --region=region-{{ region }} --shard-id={{ shard }} --group-id=region-{{ region }}/shard-{{ shard }}/replication-1 \
-  --replication-parallelism=8 --retain-entries=5000 --compact-entries=10000 \
+  --replication-parallelism=8 --raft-snapshot-timeout=5m \
+{# Region B logs whole replication batches; entry count alone cannot bound their bytes. #}
+{% if region == 'a' %}
+  --retain-entries=100000 --compact-entries=110000 \
+{% else %}
+  --retain-entries=5000 --compact-entries=10000 \
+{% endif %}
   --snapshot-storage=disk --snapshot-dir=/var/lib/oracache \
   --read-mode=leader-local --max-versions=1 --max-bytes=18000000000 --max-raft-wire-bytes=27917287424 \
 {% for id in [1, 2, 3] %}
