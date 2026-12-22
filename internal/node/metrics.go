@@ -102,6 +102,12 @@ func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
 }
 
 func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
+	if n.reads != nil {
+		reg.MustRegister(
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "oracache_ttl_buffer_keys", Help: "Pending distinct read observations."}, func() float64 { v, _, _ := n.reads.ObservationStats(); return float64(v) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "oracache_ttl_buffer_dropped_total", Help: "Discarded observations at capacity."}, func() float64 { _, v, _ := n.reads.ObservationStats(); return float64(v) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "oracache_ttl_buffer_refused_batches_total", Help: "Incoming batches refused at capacity."}, func() float64 { _, _, v := n.reads.ObservationStats(); return float64(v) }))
+	}
 	cfg := n.cfg
 	for _, target := range cfg.Replication.TargetRegions {
 		labels := prometheus.Labels{

@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Environment=BENCH_BATCH=1
+Environment=BENCH_BATCH=0
 Type=exec
 DynamicUser=yes
 NoNewPrivileges=yes
@@ -15,7 +15,7 @@ StateDirectoryMode=0700
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:19317
 Environment=OTEL_EXPORTER_OTLP_INSECURE=true
 Environment=OTEL_TRACES_SAMPLER=parentbased_traceidratio
-Environment=OTEL_TRACES_SAMPLER_ARG=0.001
+Environment=OTEL_TRACES_SAMPLER_ARG=0.005
 Environment=PYROSCOPE_SERVER_ADDRESS=http://127.0.0.1:19340
 Environment=ORA_FLIGHT_PATH=/var/lib/oracache/flight.trace
 {% endif %}
@@ -44,7 +44,7 @@ ExecStart=/opt/oracache/storage-node --node-id={{ inventory_hostname }} --peer-i
   --peer={{ id }},{{ peer }},{{ hostvars[peer].private_ip }}:28091,http://{{ hostvars[peer].private_ip }}:28191/raft \
 {% endfor %}
 {% if region == 'a' %}
-  --replication-target-region=region-b --replication-outbox-limit=200000
+  --ttl=30m --replication-target-region=region-b --replication-outbox-limit=200000
 {% else %}
   --replication-outbox-limit=200000 --replication-source-region=region-a --replication-source-group=region-a/shard-{{ shard }}/replication-1
 {% endif %}

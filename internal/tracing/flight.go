@@ -22,19 +22,26 @@ func FlightOption() grpc.ServerOption {
 		slog.Error("flight start", "error", err)
 		return grpc.EmptyServerOption{}
 	}
-	var once sync.Once
+	var once [2]sync.Once
 	return grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		start := time.Now()
 		res, err := next(ctx, req)
 		elapsed := time.Since(start)
 		sc := otel.SpanContextFromContext(ctx)
 		if elapsed >= 100*time.Millisecond && sc.IsSampled() {
-			once.Do(func() {
+			i := 0
+			file := path
+			if _, e := os.Stat("/run/ora-arm2"); e == nil {
+				i = 1
+				file += ".second"
+			} else if _, e := os.Stat("/run/ora-arm1"); e != nil {
+				return res, err
+			}
+			once[i].Do(func() {
 				trace.Log(ctx, "slowRPC", sc.TraceID().String())
 				slog.Info("flight trigger", "rpc", info.FullMethod, "elapsed", elapsed.String(), "traceID", sc.TraceID().String())
 				go func() {
-					defer fr.Stop()
-					f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+					f, e := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 					if e != nil {
 						slog.Error("flight open", "error", e)
 						return
