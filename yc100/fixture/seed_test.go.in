@@ -15,7 +15,7 @@ func TestFixture(t *testing.T) {
 	if fixtureKeys != 1024 {
 		t.Skip()
 	}
-	cfg := Config{Master: "a", Groups: map[string]map[string]string{}}
+	cfg := Config{InitialShards: 8, Master: "a", Groups: map[string]map[string]string{}}
 	for i := range 8 {
 		id := fmt.Sprint(i)
 		cfg.Groups[id] = map[string]string{"a": "a" + id, "b": "b" + id}
@@ -27,7 +27,7 @@ func TestFixture(t *testing.T) {
 	for _, id := range top.Target {
 		counts[id]++
 	}
-	if len(counts) != 8 {
+	if top.InitialShards != 8 || len(counts) != 8 {
 		t.Fatal(counts)
 	}
 	for i := range fixtureKeys {
@@ -68,7 +68,7 @@ func TestFixtureOneShard(t *testing.T) {
 		t.Fatal(e)
 	}
 	start := time.Now()
-	m := NewMachine(s, &spb.Group{ShardId: "0", Region: "a", MasterRegion: "a", TargetRegion: "b"}, 200000, nil)
+	m := NewMachine(s, &spb.Group{InitialShards: 8, ShardId: "0", Region: "a", MasterRegion: "a", TargetRegion: "b"}, 200000, nil)
 	t.Log(s.Stats(), time.Since(start))
 	if s.Stats().Keys < 1200000 || m.pendingCount.Load() != 0 {
 		t.Fatal(s.Stats())

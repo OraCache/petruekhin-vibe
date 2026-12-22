@@ -46,6 +46,9 @@ resource "yandex_vpc_security_group" "run" {
 }
 
 resource "yandex_compute_instance" "node" {
+  timeouts {
+    create = "10m"
+  }
   for_each    = local.nodes
   folder_id   = data.yandex_resourcemanager_folder.target.id
   name        = "${var.prefix}-${each.key}"

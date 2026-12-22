@@ -29,6 +29,13 @@
     - wait_for_connection:
         timeout: 120
 
+    - name: Reject sshd settings that force reverse forwards onto public interfaces
+      command: /usr/sbin/sshd -T -C user=ubuntu,addr={{ hostvars['load-a'].private_ip }},host=load-a,laddr={{ private_ip }},lport=22
+      register: sshd
+      changed_when: false
+      failed_when: sshd.rc != 0 or 'gatewayports no' not in sshd.stdout_lines
+      when: inventory_hostname in groups.storage + groups.gateways
+
     - name: Never bootstrap a stopped peer into an existing group
       stat:
         path: /etc/systemd/system/oracache.service

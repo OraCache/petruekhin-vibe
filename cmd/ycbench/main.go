@@ -273,10 +273,14 @@ func main() {
 	case "check":
 		check(n, top, *keys)
 	default:
-		name := "gw" + suffixes[*worker] + "-" + *phase
+		name := "all-" + *phase
+		var clients []pb.CacheGatewayClient
+		for i := range suffixes {
+			clients = append(clients, n.gateway("gw"+suffixes[(i+*worker)%len(suffixes)]+"-"+*phase))
+		}
 		seed := int64((*phase)[0])*10 + int64(*worker)
 		when := time.Unix(*start, 0)
-		g, p := measure(n.gateway(name), *keys, *seconds, *puts, seed, when)
+		g, p := measure(clients, *keys, *seconds, *puts, seed, when)
 		elapsed := time.Since(when)
 		report := func(op string, planned int, s stats) {
 			log.Printf("%s worker=%d gateway=%s seed=%d start_ns=%d elapsed=%s %s planned=%d success=%d success/s=%.2f latency_us=%+v", *phase, *worker, name, seed, when.UnixNano(), elapsed, op, planned, s.OK, float64(s.OK)/float64(*seconds), s)

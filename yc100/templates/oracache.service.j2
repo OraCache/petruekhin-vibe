@@ -9,6 +9,16 @@ Type=exec
 DynamicUser=yes
 NoNewPrivileges=yes
 Restart=no
+{% if inventory_hostname in groups.gateways + groups.storage %}
+StateDirectory=oracache
+StateDirectoryMode=0700
+Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:19317
+Environment=OTEL_EXPORTER_OTLP_INSECURE=true
+Environment=OTEL_TRACES_SAMPLER=parentbased_traceidratio
+Environment=OTEL_TRACES_SAMPLER_ARG=0.001
+Environment=PYROSCOPE_SERVER_ADDRESS=http://127.0.0.1:19340
+Environment=ORA_FLIGHT_PATH=/var/lib/oracache/flight.trace
+{% endif %}
 {% if inventory_hostname == 'cp' %}
 StateDirectory=oracache
 ExecStart=/opt/oracache/cp-api --config=/opt/oracache/cp.json \
@@ -27,6 +37,7 @@ ExecStart=/opt/oracache/storage-node --node-id={{ inventory_hostname }} --peer-i
   --grpc-listen={{ private_ip }}:28091 --raft-listen={{ private_ip }}:28191 \
   --region=region-{{ region }} --shard-id={{ shard }} --group-id=region-{{ region }}/shard-{{ shard }}/replication-1 \
   --replication-parallelism=8 --retain-entries=5000 --compact-entries=10000 \
+  --snapshot-storage=disk --snapshot-dir=/var/lib/oracache \
   --read-mode=leader-local --max-versions=1 --max-bytes=18000000000 --max-raft-wire-bytes=27917287424 \
 {% for id in [1, 2, 3] %}
 {% set peer = inventory_hostname.rsplit('-', 1)[0] ~ '-' ~ id %}

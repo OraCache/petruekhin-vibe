@@ -111,7 +111,7 @@ func summary(out []sample) stats {
 
 const gets = 10000
 
-func measure(c pb.CacheGatewayClient, n, sec, puts int, seed int64, start time.Time) (stats, stats) {
+func measure(clients []pb.CacheGatewayClient, n, sec, puts int, seed int64, start time.Time) (stats, stats) {
 	rate := gets + puts
 	reads, writes := make([]sample, sec*gets), make([]sample, sec*puts)
 	limit := make(chan struct{}, 16384)
@@ -120,6 +120,7 @@ func measure(c pb.CacheGatewayClient, n, sec, puts int, seed int64, start time.T
 	// Accumulate fractional PUT slots to spread non-integral ratios evenly.
 	credit, written := 0, 0
 	for i := range sec * rate {
+		c := clients[i%len(clients)]
 		credit += puts
 		write := credit >= rate
 		var row *sample
@@ -156,7 +157,7 @@ func measure(c pb.CacheGatewayClient, n, sec, puts int, seed int64, start time.T
 			row.us = time.Since(due).Microseconds()
 			if err != nil {
 				if st, ok := status.FromError(err); ok {
-					row.err = st.Code().String()
+					row.err = fmt.Sprintf("%s:%q", st.Code(), st.Message())
 				} else {
 					row.err = err.Error()
 				}

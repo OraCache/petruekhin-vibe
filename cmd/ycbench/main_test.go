@@ -7,17 +7,23 @@ import (
 	"google.golang.org/grpc"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-type testGateway struct{ pb.CacheGatewayClient }
+type testGateway struct {
+	pb.CacheGatewayClient
+	reads, writes atomic.Int64
+}
 
-func (testGateway) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+func (g *testGateway) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	g.reads.Add(1)
 	return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Data: value(r.Key)}, nil
 }
-func (testGateway) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
+func (g *testGateway) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
+	g.writes.Add(1)
 	if r.ExpectedRev != nil || len(r.Data) != 10000 {
 		return &pb.PutResponse{}, nil
 	}
@@ -26,11 +32,21 @@ func (testGateway) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption
 func TestLoad(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now().Add(time.Second)
-		g, p := measure(testGateway{}, 100, 1, 3000, 42, start)
-		if g.OK != 10000 || p.OK != 3000 || time.Since(start) < 999*time.Millisecond {
+		clients := make([]pb.CacheGatewayClient, len(suffixes))
+		for i := range clients {
+			clients[i] = &testGateway{}
+		}
+		g, p := measure(clients, 100, 1, 2000, 42, start)
+		for i, c := range clients {
+			gw := c.(*testGateway)
+			if gw.reads.Load() != 2000 || gw.writes.Load() != 400 {
+				t.Fatalf("gateway %d: GET=%d PUT=%d", i, gw.reads.Load(), gw.writes.Load())
+			}
+		}
+		if g.OK != 10000 || p.OK != 2000 || time.Since(start) < 999*time.Millisecond {
 			t.Fatal(g, p, time.Since(start))
 		}
-		g, p = measure(testGateway{}, 100, 1, 2500, 42, start.Add(-time.Second))
+		g, p = measure(clients, 100, 1, 2500, 42, start.Add(-time.Second))
 		if g.UnsentLate != 10000 || p.UnsentLate != 2500 {
 			t.Fatal(g, p)
 		}
@@ -102,13 +118,13 @@ func TestMetrics(t *testing.T) {
 
 type slowGateway struct{ testGateway }
 
-func (s slowGateway) Get(ctx context.Context, r *pb.GetRequest, opts ...grpc.CallOption) (*pb.GetResponse, error) {
+func (s *slowGateway) Get(ctx context.Context, r *pb.GetRequest, opts ...grpc.CallOption) (*pb.GetResponse, error) {
 	time.Sleep(500 * time.Millisecond)
 	return s.testGateway.Get(ctx, r, opts...)
 }
 func TestHalfSecondBacklog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		g, p := measure(slowGateway{}, 100, 1, 3000, 42, time.Now())
+		g, p := measure([]pb.CacheGatewayClient{&slowGateway{}}, 100, 1, 3000, 42, time.Now())
 		if g.OK != 10000 || p.OK != 3000 {
 			t.Fatal(g, p)
 		}
