@@ -1,0 +1,61 @@
+---
+- hosts: gateways:storage
+  gather_facts: false
+  become: true
+  vars:
+    dest_base: "{{ lookup('env', 'OBS_OUT') }}/{{ inventory_hostname }}"
+    flight: /var/lib/oracache/flight.trace
+  tasks:
+    - assert:
+        that:
+          - ansible_play_hosts_all | length == 58
+          - lookup('env', 'OBS_OUT') | length > 0
+      run_once: true
+
+    - command: journalctl -b -u oracache.service --no-pager -o short-iso-precise
+      changed_when: false
+      register: journal
+
+    - copy:
+        content: "{{ journal.stdout }}\n"
+        dest: "{{ dest_base }}.log"
+        mode: '0600'
+      delegate_to: localhost
+      become: false
+
+    - name: Locate completed captures for both windows
+      ansible.builtin.find:
+        paths: "{{ flight | dirname }}"
+        patterns: '^flight\.trace\.w[12]\.[123]$'
+        use_regex: true
+        file_type: file
+      register: captures
+
+    - name: Every triggered capture must have a matching completed file
+      assert:
+        that:
+          - "'flight start' not in journal.stdout"
+          - "'flight path' not in journal.stdout"
+          - "'flight open' not in journal.stdout"
+          - "'flight write' not in journal.stdout"
+          - captures.skipped_paths | length == 0
+          - journal.stdout.count('flight trigger') == captures.matched
+          - journal.stdout.count('flight saved') == captures.matched
+
+    - name: Reject empty or unreported captures
+      assert:
+        that:
+          - item.size > 0
+          - "('file=' ~ item.path) in journal.stdout"
+      loop: "{{ captures.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - fetch:
+        src: "{{ item.path }}"
+        dest: "{{ dest_base }}{{ item.path | replace(flight, '') }}.trace"
+        flat: true
+        validate_checksum: true
+      loop: "{{ captures.files }}"
+      loop_control:
+        label: "{{ item.path }}"
