@@ -39,10 +39,15 @@ func fixtureFill(m *machine) {
 		panic("fixture needs empty store")
 	}
 	m.slots = [count]slot{}
+	ownsBucket := false
 	for i, id := range fixtureOwners() {
 		if m.shard == id {
+			ownsBucket = true
 			m.slots[i] = slot{live: m.emptyBucket(), epoch: 1}
 		}
+	}
+	if !ownsBucket {
+		return // Prepared shards start empty until AddShard assigns buckets.
 	}
 	value := make([]byte, 10000)
 	n := 0

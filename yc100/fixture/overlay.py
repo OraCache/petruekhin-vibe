@@ -13,7 +13,7 @@ for keys in (1024, 10_000_000):
         dst = out / src.name
         text = src.read_text()
         if name == 'controller':
-            marker = 'c.topology.Store(top)'
+            marker = 'if cfg.Persistence != nil {'
             hook = 'fixtureRoutes(cfg, top)'
         else:
             marker = 'return m\n}'

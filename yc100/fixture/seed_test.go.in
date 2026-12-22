@@ -15,8 +15,8 @@ func TestFixture(t *testing.T) {
 	if fixtureKeys != 1024 {
 		t.Skip()
 	}
-	cfg := Config{InitialShards: 8, Master: "a", Groups: map[string]map[string]string{}}
-	for i := range 8 {
+	cfg := Config{Persistence: &testState{revision: 1}, InitialShards: 1, Master: "a", Groups: map[string]map[string]string{}}
+	for i := range 9 {
 		id := fmt.Sprint(i)
 		cfg.Groups[id] = map[string]string{"a": "a" + id, "b": "b" + id}
 	}
@@ -27,7 +27,7 @@ func TestFixture(t *testing.T) {
 	for _, id := range top.Target {
 		counts[id]++
 	}
-	if top.InitialShards != 8 || len(counts) != 8 {
+	if top.InitialShards != 1 || len(counts) != 8 {
 		t.Fatal(counts)
 	}
 	for i := range fixtureKeys {
