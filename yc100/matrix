@@ -234,6 +234,6 @@ for op,count in [('GET',600000),('PUT',60*int(puts))]:
  ok,miss,p99=zip(*rows);print(label,op,'rc',rc,'ok',sum(ok),'unsent',sum(miss),'errors',10*count-sum(ok)-sum(miss),'p99us',min(p99),max(p99))
 PY
 }
-arm unary10 1 1000
-arm unary20 2 2000
+arm bidi10 1 1000
+arm bidi20 2 2000
 systemctl --user is-active --quiet yc100-obs

@@ -37,12 +37,19 @@ def post(path, body):
     return r.json()
 
 
-def check_trace(doc, gateway):
-    rows = list(spans(doc))
-    require(any(s == 'storage-node' for s, _, _ in rows), 'missing storage span: '+gateway)
-    require(any(s == 'api-gateway' and host == gateway and
-                {'grpc.out_payload', 'grpc.in_payload', 'grpc.end'} <= {e['name'] for e in span.get('events', [])}
-                for s, host, span in rows), 'missing gateway gRPC events: '+gateway)
+def check_trace(doc, gateway, tid):
+    trace_id = base64.b64encode(bytes.fromhex(tid)).decode()
+    rows = [(s, host, span) for s, host, span in spans(doc)
+            if span.get('traceId') == trace_id and span.get('spanId')
+            and span.get('status', {}).get('code') != 'STATUS_CODE_ERROR']
+    incoming = {span['spanId'] for s, host, span in rows if s == 'api-gateway' and host == gateway
+                and span.get('name') == 'gateway.v1.CacheGateway/Get' and span.get('kind') == 'SPAN_KIND_SERVER'}
+    requests = {span['spanId'] for s, host, span in rows if s == 'api-gateway' and host == gateway
+                and span.get('name') == 'bidi.request' and span.get('kind') == 'SPAN_KIND_CLIENT'
+                and span.get('parentSpanId') in incoming}
+    require(any(s == 'storage-node' and span.get('name') == 'bidi.handle'
+                and span.get('kind') == 'SPAN_KIND_SERVER' and span.get('parentSpanId') in requests
+                for s, _, span in rows), 'missing linked GET/bidi.request/bidi.handle: '+gateway)
 
 
 def live(root, start):
@@ -57,7 +64,7 @@ def live(root, start):
             for host, tid in list(ids.items()):
                 r = requests.get(TEMPO+'traces/'+tid, headers={'Accept':'application/json'}, timeout=5)
                 r.raise_for_status()
-                check_trace(r.json(), host)
+                check_trace(r.json(), host, tid)
                 (out/(tid+'.json')).write_bytes(r.content)
                 del ids[host]
             cpu = next((t['ID'] for t in post('ProfileTypes', {}).get('profileTypes', []) if t['sampleType']=='cpu'), None)
@@ -67,7 +74,7 @@ def live(root, start):
                             start=start*1000, end=int(time.time()*1000), maxNodes=100))
                 require(profile_ok(doc), 'no new CPU stacks: '+svc)
                 (out/(svc+'.json')).write_text(json.dumps(doc))
-            print('Verified 10 fresh Gateway→Storage traces, gRPC events and fresh CPU profiles for both services')
+            print('Verified 10 fresh Gateway GETs linked to bidi requests and Storage handlers, and fresh CPU profiles for both services')
             return
         except (ValueError, requests.RequestException) as exc:
             if time.monotonic() >= deadline:
@@ -78,7 +85,10 @@ def live(root, start):
 
 def archive(root):
     errors = []
-    for label in ('unary10', 'unary20'):
+    # Keep historical archives readable, but never accept a missing or mixed window.
+    labels = [line.split()[0] for line in (root/'windows').read_text().splitlines() if line.strip()]
+    require(labels in (['bidi10', 'bidi20'], ['unary10', 'unary20']), 'unexpected windows: '+str(labels))
+    for label in labels:
         d = root/label
         for svc in SERVICES:
             for kind in ('cpu', 'alloc_space', 'inuse_space'):

@@ -103,13 +103,17 @@
       delay: 2
       when: inventory_hostname in groups.storage
 
-    - name: Wait for gateways to load routes
+    - name: Wait for gateways to load routes and see every diagnostic read and write leader
       uri:
-        url: http://{{ private_ip }}:9466/healthz
+        url: http://{{ private_ip }}:9466/routes
         use_proxy: false
         timeout: 3
       register: gateway
-      until: gateway.status == 200
+      until: >-
+        gateway.status == 200 and gateway.json.revision > 0 and gateway.json.partition_count > 0 and
+        (not (diagnostic_build | default(false) | bool) or
+         (gateway.json.partition_count == 8 and gateway.json.read_routes | length == 8 and
+          gateway.json.write_routes | length == 8))
       retries: 30
       delay: 1
       when: inventory_hostname in groups.gateways
@@ -141,7 +145,7 @@
                 proc = pathlib.Path('/proc') / sys.argv[1]
                 env = set((proc / 'environ').read_bytes().decode().split(chr(0)))
                 args = set((proc / 'cmdline').read_bytes().decode().split(chr(0)))
-                required = {'BENCH_BATCH=0', 'OTEL_TRACES_SAMPLER_ARG=0.005',
+                required = {'BENCH_BATCH=1', 'OTEL_TRACES_SAMPLER_ARG=0.005',
                             'OTEL_TRACES_SAMPLER=parentbased_traceidratio',
                             'OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:19317',
                             'OTEL_EXPORTER_OTLP_INSECURE=true',

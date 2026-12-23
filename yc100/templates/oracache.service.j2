@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Environment=BENCH_BATCH=0
+Environment=BENCH_BATCH={{ 1 if diagnostic_build | default(false) | bool and inventory_hostname != 'cp' else 0 }}
 Type=exec
 DynamicUser=yes
 NoNewPrivileges=yes
