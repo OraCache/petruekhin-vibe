@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+[[ $# == 1 && -d $1 ]] || { printf 'usage: obs/fetch RUN_DIRECTORY\n' >&2; exit 2; }
+export OBS_OUT="$(realpath -e -- "$1")/obs"
+mkdir -p -- "$OBS_OUT"
+../.venv/bin/ansible-playbook -f 6 -i hosts.yml ../fetch-flights.yml
+[[ $(find "$OBS_OUT" -maxdepth 1 -name '*.log' -type f | wc -l) == 58 ]]

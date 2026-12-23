@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/OraCache/oracache/internal/partition"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 )
 
 var regions = []string{"region-a", "region-b"}
@@ -209,6 +211,13 @@ func check(n nodes, top *s.Topology, keys int) {
 			c := n.gateway(name)
 			for b, i := range samples {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				// Force one trace per gateway outside the load window, independent of the sampling rate.
+				if b == 0 {
+					var id [24]byte
+					rand.Read(id[:])
+					ctx = metadata.AppendToOutgoingContext(ctx, "traceparent", fmt.Sprintf("00-%x-%x-01", id[:16], id[16:]))
+					log.Printf("probe gateway=%s trace=%x", name, id[:16])
+				}
 				by, err := get(ctx, c, key(i))
 				cancel()
 				if err != nil || !strings.HasPrefix(by, side+"-"+top.Target[b]+"-") {

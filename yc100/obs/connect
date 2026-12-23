@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+import json
+import os
+import shlex
+import socket
+import subprocess as sp
+import sys
+from pathlib import Path
+
+unit = 'yc100-obs'
+probe = r"""
+import http.client, socket, subprocess
+listeners = subprocess.check_output(['ss', '-HlnOt', '( sport = :19317 or sport = :19340 )'], text=True)
+if sorted(line.split()[3] for line in listeners.splitlines()) != ['127.0.0.1:19317', '127.0.0.1:19340']:
+    raise SystemExit('unexpected telemetry listeners: ' + listeners)
+with socket.create_connection(('127.0.0.1', 19317), timeout=5) as s:
+    s.sendall(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' + bytes.fromhex('000000040000000000'))
+    if s.recv(9, socket.MSG_WAITALL)[3:5] != b'\x04\x00':
+        raise SystemExit('missing OTLP HTTP/2 SETTINGS')
+c = http.client.HTTPConnection('127.0.0.1', 19340, timeout=5)
+c.request('GET', '/ready')
+if c.getresponse().status != 200:
+    raise SystemExit('Pyroscope not ready')
+"""
+
+
+def supervise():
+    groups = json.loads(Path('hosts.yml').read_text())['all']['children']
+    hosts = [h for g in ('gateways', 'storage') for h in groups[g]['hosts']]
+    expected = {f'gw{i}-{r}' for i in ('',2,3,4,5) for r in 'ab'}
+    expected.update(f'{r}-{i}-{p}' for r in 'ab' for i in range(8) for p in (1,2,3))
+    if len(hosts) != 58 or set(hosts) != expected:
+        sys.exit('unexpected inventory')
+    ssh = ['ssh', '-F', 'ssh_config', '-nT', '-oConnectTimeout=15',
+           '-oServerAliveInterval=10', '-oServerAliveCountMax=3', '-oExitOnForwardFailure=yes']
+    # Share one authenticated jump transport instead of racing sshd MaxStartups.
+    mux = os.environ['RUNTIME_DIRECTORY'] + '/jump'
+    jump = sp.Popen([*ssh, '-M', '-S', mux, 'load-a', 'echo ready; exec sleep 7200'], stdout=sp.PIPE)
+    if jump.stdout.readline() != b'ready\n':
+        sys.exit('jump failed')
+    proxy = f'ProxyCommand=ssh -F ssh_config -S {mux} -W %h:%p load-a'
+    remote = 'python3 -c ' + shlex.quote(probe) + ' && echo ready && exec sleep 7200'
+    children = {jump.pid: ('load-a', jump)}
+    for i in range(0, len(hosts), 8):
+        batch = {}
+        for host in hosts[i:i+8]:
+            proc = sp.Popen([*ssh, '-o', proxy, '-R', '127.0.0.1:19317:127.0.0.1:19317',
+                             '-R', '127.0.0.1:19340:127.0.0.1:19340', host, remote], stdout=sp.PIPE)
+            batch[host] = proc
+            children[proc.pid] = host, proc
+        for host, proc in batch.items():
+            if proc.stdout.readline() != b'ready\n':
+                sys.exit(f'{host}: tunnel verification failed')
+    pid, _ = os.waitpid(-1, os.WNOHANG)
+    if pid:
+        sys.exit(f'{children[pid][0]} disconnected during startup')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(b'READY=1', os.environ['NOTIFY_SOCKET'].replace('@', '\0', 1))
+    pid, status = os.wait()
+    sys.exit(f'{children[pid][0]} disconnected: {os.waitstatus_to_exitcode(status)}')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['probe']:
+        sp.run(['python3', '-c', probe], check=True)
+        sys.exit(0)
+    if sys.argv[1:] == ['stop']:
+        os.execlp('systemctl', 'systemctl', '--user', 'stop', unit)
+    if sys.argv[1:] == ['serve'] and 'NOTIFY_SOCKET' in os.environ:
+        supervise()
+    if len(sys.argv) != 1:
+        sys.exit('usage: obs/connect [stop]')
+    sp.run(['python3', '-c', probe], check=True)
+    os.execlp('systemd-run', 'systemd-run', '--user', '--collect', '--same-dir', '--unit='+unit,
+              '--service-type=notify', '-p', 'RuntimeDirectory='+unit, '-p', 'RuntimeDirectoryMode=0700',
+              '-p', 'TimeoutStartSec=180', '-p', 'RuntimeMaxSec=2h', '-p', 'TimeoutStopSec=5',
+              str(Path(__file__).resolve()), 'serve')
