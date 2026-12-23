@@ -26,12 +26,13 @@ type BucketSource interface {
 }
 
 type BucketSender struct {
-	Parallelism int
-	source      BucketSource
-	logger      *slog.Logger
-	mu          sync.Mutex
-	clients     map[string]*bucketClient
-	closed      bool
+	Parallelism     int
+	ObserveDelivery func(time.Duration, bool)
+	source          BucketSource
+	logger          *slog.Logger
+	mu              sync.Mutex
+	clients         map[string]*bucketClient
+	closed          bool
 }
 
 type bucketClient struct {
@@ -119,9 +120,14 @@ func (s *BucketSender) deliver(ctx context.Context, req *pb.ReplicateRequest, ad
 			return false
 		}
 		attempt, cancel := context.WithTimeout(ctx, time.Second)
+		start := time.Now()
 		response, err := client.Replicate(attempt, req)
 		cancel()
-		if err == nil && response.GetAppliedId() >= id {
+		ok := err == nil && response.GetAppliedId() >= id
+		if s.ObserveDelivery != nil {
+			s.ObserveDelivery(time.Since(start), ok)
+		}
+		if ok {
 			return true
 		}
 		if status.Code(err) == codes.FailedPrecondition && status.Convert(err).Message() == "STALE_ROUTE" {

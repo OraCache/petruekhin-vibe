@@ -127,6 +127,7 @@ type Node struct {
 		Close()
 	}
 	bucketPending           atomic.Int64
+	observeBucket           func(string, time.Duration, bool)
 	ttlBatcher              *ttl.Batcher
 	ttlExpirer              *ttl.Expirer
 	reads                   *ttl.Buffer
@@ -247,7 +248,7 @@ func New(cfg Config) (*Node, error) {
 		n.cfg.Idempotency.MaxBytes = registryBytes
 		n.reads = ttl.NewBuffer(ttl.DefaultBufferCapacity)
 		buckets := sharding.NewMachine(n.store, n.identity(), rc.OutboxLimit, &n.bucketPending)
-		buckets.Bind(n.reads, observe)
+		buckets.Bind(n.reads, observe, registerOutboxMetrics(metrics.Prometheus(), n))
 		machine = buckets
 	} else {
 		n.fixed = NewStateMachine(n.store, replState)
@@ -256,8 +257,8 @@ func New(cfg Config) (*Node, error) {
 			n.fixed.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
 		}
 		n.reads, machine = n.fixed.reads, n.fixed
+		registerOutboxMetrics(metrics.Prometheus(), n)
 	}
-	registerOutboxMetrics(metrics.Prometheus(), n)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
@@ -379,6 +380,7 @@ func New(cfg Config) (*Node, error) {
 		if cfg.BucketRouting {
 			sender := replication.NewBucketSender(&bucketSource{Node: n}, n.log)
 			sender.Parallelism = cfg.ReplicationParallelism
+			sender.ObserveDelivery = func(d time.Duration, ok bool) { n.observeBucket("delivery", d, ok) }
 			n.senders = append(n.senders, sender)
 			continue
 		}

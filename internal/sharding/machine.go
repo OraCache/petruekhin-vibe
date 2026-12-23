@@ -64,7 +64,7 @@ type machineConfig struct {
 	data                         *store.Store
 	pendingCount                 *atomic.Int64
 	reads                        *ttl.Buffer
-	observe                      func(string)
+	observe, rejectOutbox        func(string)
 	ttlMillis                    int64
 	initial                      uint32
 	receiptLimit                 int64
@@ -122,8 +122,8 @@ func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atom
 }
 
 // Bind attaches node-local telemetry and the read buffer before Raft starts.
-func (m *machine) Bind(reads *ttl.Buffer, observe func(string)) {
-	m.reads, m.observe = reads, observe
+func (m *machine) Bind(reads *ttl.Buffer, observe, rejectOutbox func(string)) {
+	m.reads, m.observe, m.rejectOutbox = reads, observe, rejectOutbox
 }
 
 func (m *machine) emptyBucket() *bucket {

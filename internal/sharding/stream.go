@@ -129,20 +129,31 @@ func (m *machine) admit(events []*spb.Event) error {
 	if m.target != "" && m.limit > 0 && len(events) > m.limit {
 		return status.Error(codes.ResourceExhausted, "event batch exceeds replication outbox limit")
 	}
-	full := len(events) > m.outboxSpace()
+	eventsFull := len(events) > m.outboxSpace()
+	bytesFull := false
 	projected := make(map[uint32]streamProjection)
 	for _, e := range events {
 		id := bucketID(e.Key)
 		p, err := m.projectEvent(id, projected[id], e)
 		if err == waitForOutbox {
 			// A later event may make the batch too large even after ACKs.
-			full = true
+			bytesFull = true
 		} else if err != nil {
 			return err
 		}
 		projected[id] = p
 	}
-	if full {
+	if eventsFull || bytesFull {
+		if m.rejectOutbox != nil {
+			switch {
+			case eventsFull && bytesFull:
+				m.rejectOutbox("both")
+			case eventsFull:
+				m.rejectOutbox("events")
+			default:
+				m.rejectOutbox("bucket_bytes")
+			}
+		}
 		return waitForOutbox
 	}
 	return nil

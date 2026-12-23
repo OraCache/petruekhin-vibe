@@ -127,7 +127,7 @@ func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
 	return func(outcome string) { counter.WithLabelValues(outcome).Inc() }
 }
 
-func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
+func registerOutboxMetrics(reg prometheus.Registerer, n *Node) func(string) {
 	if n.reads != nil {
 		reg.MustRegister(
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "oracache_ttl_buffer_keys", Help: "Pending distinct read observations."}, func() float64 { v, _, _ := n.reads.ObservationStats(); return float64(v) }),
@@ -153,5 +153,27 @@ func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
 				Name: "oracache_replication_outbox_limit", Help: "Maximum pending replication entries on this source replica.", ConstLabels: labels,
 			}, func() float64 { return float64(cfg.Replication.OutboxLimit) }),
 		)
+		if cfg.BucketRouting {
+			bucketReg := prometheus.WrapRegistererWith(labels, reg)
+			rejected := prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "oracache_replication_outbox_rejections_total",
+				Help: "Retryable outbox admission refusals for write or transfer event batches during Raft apply on this replica, not client errors. Counts each batch once by shard event limit, per-bucket byte limit or both; excludes TTL scans and oversized batches.",
+			}, []string{"reason"})
+			bucketReg.MustRegister(rejected)
+			for _, reason := range []string{"events", "bucket_bytes", "both"} {
+				rejected.WithLabelValues(reason)
+			}
+			durations := cpmetrics.NewDuration(bucketReg, "oracache_replication_bucket_duration_seconds",
+				"Source time per bucket delivery RPC (error on RPC failure or insufficient applied ID) or local Raft ACK call (error on call failure), including retries as separate attempts.", "stage", "outcome")
+			n.observeBucket = func(stage string, d time.Duration, ok bool) {
+				outcome := "ok"
+				if !ok {
+					outcome = "error"
+				}
+				durations.WithLabelValues(stage, outcome).Observe(d.Seconds())
+			}
+			return func(reason string) { rejected.WithLabelValues(reason).Inc() }
+		}
 	}
+	return nil
 }

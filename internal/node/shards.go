@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"strconv"
+	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
@@ -143,7 +144,9 @@ func (s *bucketSource) Next(ctx context.Context, skip [partition.DefaultCount]by
 	req := &rpb.ReplicateRequest{SourceRegion: s.cfg.Region, TargetRegion: target, ShardId: s.cfg.ShardID, StreamId: s.cfg.GroupID, Batch: pending.Pending, Destination: route}
 	ack := func(ctx context.Context) error {
 		a := &spb.Ack{Bucket: id, Region: target, FirstSequence: first.Sequence, Sequence: last.Sequence}
+		start := time.Now()
 		_, err := s.inst.ApplyBucket(ctx, &spb.Command{Route: pending.Source, Request: &spb.Command_Ack{Ack: a}})
+		s.observeBucket("ack", time.Since(start), err == nil)
 		return err
 	}
 	return req, s.replicationTargets(target, dest), ack, nil
