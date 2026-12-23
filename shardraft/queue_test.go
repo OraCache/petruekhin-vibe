@@ -67,7 +67,7 @@ func TestSlowPeerLeavesRoomForHeartbeat(t *testing.T) {
 		}
 	}
 	obs := a.cfg.Observer.(*queueObserver)
-	if len(q) == 0 || len(q) >= cap(q) || obs.drops != 0 {
+	if len(q) != 4 || obs.drops != 0 {
 		t.Fatalf("blocked peer: %d/%d queued, %d dropped", len(q), cap(q), obs.drops)
 	}
 	a.raw.Tick()

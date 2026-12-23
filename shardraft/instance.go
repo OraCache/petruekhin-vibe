@@ -205,7 +205,7 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
 		MaxSizePerMsg: 1 << 20, MaxCommittedSizePerReady: 16 << 20,
 		// Leave outbound slots for heartbeats and empty appends, which don't count as inflights.
-		MaxUncommittedEntriesSize: 128 << 20, MaxInflightMsgs: peerQueue / 2, MaxInflightBytes: 128 << 20,
+		MaxUncommittedEntriesSize: 128 << 20, MaxInflightMsgs: 4, MaxInflightBytes: 128 << 20,
 		CheckQuorum: true, PreVote: true, ReadOnlyOption: raft.ReadOnlySafe,
 		DisableProposalForwarding: true, Logger: cfg.Logger,
 	})
