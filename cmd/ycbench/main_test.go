@@ -32,11 +32,13 @@ func (g *testGateway) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOpt
 func TestLoad(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now().Add(time.Second)
-		clients := make([]pb.CacheGatewayClient, len(suffixes))
+		clients := make([]pb.CacheGatewayClient, legacyGateways)
 		for i := range clients {
 			clients[i] = &testGateway{}
 		}
-		g, p := measure(clients, 100, 1, 2000, 42, start)
+		plan := loadPlan{gateways: len(clients), workers: 1, rates: [2]int{10000, 2000}}
+		out := measure(clients, plan, 100, 1, 42, start)
+		g, p := summary(out[0]), summary(out[1])
 		for i, c := range clients {
 			gw := c.(*testGateway)
 			if gw.reads.Load() != 2000 || gw.writes.Load() != 400 {
@@ -46,7 +48,9 @@ func TestLoad(t *testing.T) {
 		if g.OK != 10000 || p.OK != 2000 || time.Since(start) < 999*time.Millisecond {
 			t.Fatal(g, p, time.Since(start))
 		}
-		g, p = measure(clients, 100, 1, 2500, 42, start.Add(-time.Second))
+		plan.rates[1] = 2500
+		out = measure(clients, plan, 100, 1, 42, start.Add(-time.Second))
+		g, p = summary(out[0]), summary(out[1])
 		if g.UnsentLate != 10000 || p.UnsentLate != 2500 {
 			t.Fatal(g, p)
 		}
@@ -58,7 +62,7 @@ func TestSummary(t *testing.T) {
 		t.Fatal(s)
 	}
 }
-func TestNodes(t *testing.T) {
+func testNodes(gateways int) nodes {
 	n := nodes{"cp": "127.0.0.1"}
 	add := func(name string) { n[name] = "127.0.0." + strconv.Itoa(len(n)+1) }
 	for _, side := range []string{"a", "b"} {
@@ -71,22 +75,39 @@ func TestNodes(t *testing.T) {
 				add(replica(side, i, p))
 			}
 		}
+		for i := 6; i <= gateways; i++ {
+			add("gw" + strconv.Itoa(i) + "-" + side)
+		}
 	}
-	if err := n.validate(); err != nil {
+	return n
+}
+func TestNodes(t *testing.T) {
+	n := testNodes(5)
+	if err := n.validate(false); err != nil {
+		t.Fatal(err)
+	}
+	if n.validate(true) == nil {
+		t.Fatal("accepted 69 hosts in ratio mode")
+	}
+	n = testNodes(10)
+	if len(n) != 79 {
+		t.Fatal(len(n))
+	}
+	if err := n.validate(true); err != nil {
 		t.Fatal(err)
 	}
 	n["gw5-b"] = n["gw-a"]
-	if n.validate() == nil {
+	if n.validate(true) == nil {
 		t.Fatal("accepted duplicate gateway")
 	}
 	delete(n, "gw5-b")
-	add("gw1-b")
-	if n.validate() == nil {
+	n["gw1-b"] = "127.0.0.100"
+	if n.validate(true) == nil {
 		t.Fatal("accepted misnamed gateway")
 	}
 }
 
-func TestStable(t *testing.T) {
+func testTopology() *s.Topology {
 	top := &s.Topology{MasterRegion: "region-a", Current: map[string]*s.RegionMap{"region-a": {}, "region-b": {}}}
 	for i := range 128 {
 		id := strconv.Itoa(i % 8)
@@ -95,6 +116,10 @@ func TestStable(t *testing.T) {
 			m.Buckets = append(m.Buckets, &s.Route{ShardId: id, GroupId: region + "/shard-" + id + "/replication-1"})
 		}
 	}
+	return top
+}
+func TestStable(t *testing.T) {
+	top := testTopology()
 	if !stable(top, 8) {
 		t.Fatal("balanced map rejected")
 	}
@@ -124,7 +149,9 @@ func (s *slowGateway) Get(ctx context.Context, r *pb.GetRequest, opts ...grpc.Ca
 }
 func TestHalfSecondBacklog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		g, p := measure([]pb.CacheGatewayClient{&slowGateway{}}, 100, 1, 3000, 42, time.Now())
+		plan := loadPlan{gateways: 1, workers: 1, rates: [2]int{10000, 3000}}
+		out := measure([]pb.CacheGatewayClient{&slowGateway{}}, plan, 100, 1, 42, time.Now())
+		g, p := summary(out[0]), summary(out[1])
 		if g.OK != 10000 || p.OK != 3000 {
 			t.Fatal(g, p)
 		}

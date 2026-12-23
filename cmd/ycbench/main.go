@@ -38,14 +38,32 @@ func replica(region string, shard, peer int) string {
 
 type nodes map[string]string
 
-var suffixes = [...]string{"", "2", "3", "4", "5"}
+const (
+	legacyGateways = 5
+	maxGateways    = 10
+	maxWorkers     = 10
+)
 
-func (n nodes) validate() error {
+func host(kind string, index int, side string) string {
+	if index > 0 {
+		kind += strconv.Itoa(index + 1)
+	}
+	return kind + "-" + side
+}
+
+func (n nodes) validate(requireFull bool) error {
+	g := maxGateways
+	if !requireFull && len(n) == 69 {
+		g = legacyGateways
+	}
 	names := []string{"cp"}
 	for _, region := range regions {
-		for _, suffix := range suffixes {
-			end := suffix + "-" + strings.TrimPrefix(region, "region-")
-			names = append(names, "gw"+end, "load"+end)
+		side := strings.TrimPrefix(region, "region-")
+		for i := range g {
+			names = append(names, host("gw", i, side))
+		}
+		for i := range legacyGateways {
+			names = append(names, host("load", i, side))
 		}
 		for i := range 8 {
 			for p := 1; p <= 3; p++ {
@@ -179,7 +197,7 @@ func inspect(ip string, want int, source bool) error {
 	}
 	return metrics(resp.Body, want, source)
 }
-func check(n nodes, top *s.Topology, keys int) {
+func check(n nodes, top *s.Topology, keys, gateways int) {
 	counts := map[string]int{}
 	samples := map[uint32]int{}
 	for i := range keys {
@@ -206,8 +224,8 @@ func check(n nodes, top *s.Topology, keys int) {
 		}
 	}
 	for _, side := range []string{"a", "b"} {
-		for _, suffix := range suffixes {
-			name := "gw" + suffix + "-" + side
+		for i := range gateways {
+			name := host("gw", i, side)
 			c := n.gateway(name)
 			for b, i := range samples {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -237,28 +255,42 @@ func main() {
 	phase := flag.String("phase", "", "bootstrap|warm|a|b|check")
 	keys := flag.Int("keys", 10000000, "number of 10000-byte values")
 	seconds := flag.Int("seconds", 60, "load duration in seconds (60..900)")
-	worker := flag.Int("worker", -1, "regional generator index (0..4)")
-	puts := flag.Int("puts", 0, "PUT/s per generator (1000|2000|2500|3000)")
+	gateways := flag.Int("gateways", legacyGateways, "active gateways per region (1..10)")
+	workers := flag.Int("workers", 0, "regional generator count (1..10) sharing 50000 GET/s and 10000 PUT/s")
+	clockOffset := flag.Duration("clock-offset", 0, "local clock minus coordinator clock; start_ns remains coordinator time")
+	worker := flag.Int("worker", -1, "zero-based regional generator index")
+	puts := flag.Int("puts", 0, "legacy PUT/s per generator (1000|2000|2500|3000; without -workers)")
 	start := flag.Int64("start", 0, "load start in Unix seconds")
 	flag.Parse()
 	if flag.NArg() != 0 || *keys <= 0 || *seconds <= 0 || *seconds > 3600 {
 		log.Fatal("need positive keys and seconds (max 3600), no positional arguments")
 	}
+	if *gateways < 1 || *gateways > maxGateways || *workers < 0 || *workers > maxWorkers {
+		log.Fatal("need -gateways 1..10 and, for ratio load, -workers 1..10")
+	}
 	if *phase == "a" || *phase == "b" {
-		if *worker < 0 || *worker >= len(suffixes) || *seconds < 60 || *seconds > 900 || *start <= 0 || *start > 9223372036 {
-			log.Fatal("need -worker 0..4, -seconds 60..900 and -start Unix seconds")
+		w := *workers
+		if w == 0 {
+			w = legacyGateways
 		}
-		switch *puts {
-		case 1000, 2000, 2500, 3000:
-		default:
-			log.Fatal("need -puts 1000|2000|2500|3000")
+		if *worker < 0 || *worker >= w || *seconds < 60 || *seconds > 900 || *start <= 0 || *start > 9223372036 {
+			log.Fatalf("need -worker 0..%d, -seconds 60..900 and -start Unix seconds", w-1)
+		}
+		if *workers == 0 {
+			switch *puts {
+			case 1000, 2000, 2500, 3000:
+			default:
+				log.Fatal("need -puts 1000|2000|2500|3000 without -workers")
+			}
+		} else if *puts != 0 {
+			log.Fatal("-puts cannot be used with -workers")
 		}
 	}
 	raw, err := os.ReadFile(*config)
 	must(err)
 	var n nodes
 	must(json.Unmarshal(raw, &n))
-	must(n.validate())
+	must(n.validate(*workers > 0 || *gateways > legacyGateways))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	cp := s.NewShardAdminClient(dial(n["cp"] + ":28081"))
@@ -280,23 +312,36 @@ func main() {
 	case "warm":
 		warm(n.gateway("gw-a"), *keys)
 	case "check":
-		check(n, top, *keys)
+		check(n, top, *keys, *gateways)
 	default:
 		name := "all-" + *phase
-		var clients []pb.CacheGatewayClient
-		for i := range suffixes {
-			clients = append(clients, n.gateway("gw"+suffixes[(i+*worker)%len(suffixes)]+"-"+*phase))
+		p := loadPlan{gateways: *gateways, workers: *workers, worker: *worker, rates: [2]int{50000, 10000}}
+		seed := int64((*phase)[0]) * 10
+		rotation := 0
+		if *workers == 0 {
+			p.workers, p.worker, p.rates = 1, 0, [2]int{gets, *puts}
+			seed += int64(*worker)
+			rotation = *worker
 		}
-		seed := int64((*phase)[0])*10 + int64(*worker)
+		names := make([]string, *gateways)
+		clients := make([]pb.CacheGatewayClient, *gateways)
+		for i := range clients {
+			names[i] = host("gw", (i+rotation)%*gateways, *phase)
+			clients[i] = n.gateway(names[i])
+		}
 		when := time.Unix(*start, 0)
-		g, p := measure(clients, *keys, *seconds, *puts, seed, when)
-		elapsed := time.Since(when)
-		report := func(op string, planned int, s stats) {
-			log.Printf("%s worker=%d gateway=%s seed=%d start_ns=%d elapsed=%s %s planned=%d success=%d success/s=%.2f latency_us=%+v", *phase, *worker, name, seed, when.UnixNano(), elapsed, op, planned, s.OK, float64(s.OK)/float64(*seconds), s)
+		localStart := when.Add(*clockOffset)
+		log.Printf("worker ready: coordinator=%d local=%d", when.UnixNano(), localStart.UnixNano())
+		out := measure(clients, p, *keys, *seconds, seed, localStart)
+		elapsed := time.Since(localStart)
+		ok := true
+		for op, samples := range out {
+			s := summary(samples)
+			log.Printf("%s worker=%d gateway=%s seed=%d start_ns=%d elapsed=%s %s planned=%d success=%d success/s=%.2f latency_us=%+v", *phase, *worker, name, seed, when.UnixNano(), elapsed, ops[op], len(samples), s.OK, float64(s.OK)/float64(*seconds), s)
+			ok = ok && s.OK == len(samples)
 		}
-		report("GET", gets**seconds, g)
-		report("PUT", *puts**seconds, p)
-		if g.OK != gets**seconds || p.OK != *puts**seconds {
+		must(writePairs(os.Stdout, names, *phase, *worker, p, *seconds, out))
+		if !ok {
 			log.Fatal("errors or unsent")
 		}
 	}

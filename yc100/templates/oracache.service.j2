@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Environment=BENCH_BATCH={{ 1 if diagnostic_build | default(false) | bool and inventory_hostname != 'cp' else 0 }}
+Environment=BENCH_BATCH={{ 1 if inventory_hostname != 'cp' else 0 }}
 Type=exec
 DynamicUser=yes
 NoNewPrivileges=yes
@@ -12,12 +12,14 @@ Restart=no
 {% if inventory_hostname in groups.gateways + groups.storage %}
 StateDirectory=oracache
 StateDirectoryMode=0700
+{% if diagnostic_build | default(false) | bool %}
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:19317
 Environment=OTEL_EXPORTER_OTLP_INSECURE=true
 Environment=OTEL_TRACES_SAMPLER=parentbased_traceidratio
 Environment=OTEL_TRACES_SAMPLER_ARG=0.005
 Environment=PYROSCOPE_SERVER_ADDRESS=http://127.0.0.1:19340
 Environment=ORA_FLIGHT_PATH=/var/lib/oracache/flight.trace
+{% endif %}
 {% endif %}
 {% if inventory_hostname == 'cp' %}
 StateDirectory=oracache

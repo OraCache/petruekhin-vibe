@@ -32,10 +32,10 @@ case ${1:-} in
   .venv/bin/python -m pip install -r requirements.txt
   exit;;
  build) mkdir -p work; exec 9>work/.lock; flock -n 9 || fail 'Driver active'; [[ ! -e work/active ]] || fail 'Stand active'; build; exit;;
- verify) cd work; python ../obs/verify.py archive "${2:?run prefix}"; exit;;
- run) [[ ${2:-} == --pay-69 ]] || fail 'Платный запуск требует bash matrix run --pay-69';;
+
+ run) [[ ${2:-} == --pay-79-ratios-and-cleanup ]] || fail 'Платный запуск требует bash matrix run --pay-79-ratios-and-cleanup';;
  plan|destroy|status) ;;
- *) fail 'bash matrix setup | build | plan | run --pay-69 | status | destroy | verify PREFIX';;
+ *) fail 'bash matrix setup | build | plan | run --pay-79-ratios-and-cleanup | status | destroy';;
 esac
 [[ $base =~ ^/[a-zA-Z0-9._/-]+$ ]] || fail 'Use an ASCII path without spaces'
 mkdir -p work
@@ -72,12 +72,8 @@ PY
  [[ $seed == local ]] || fail 'Diagnostic matrix requires local fixture'
  git merge-base --is-ancestor 360a3b9 HEAD || fail 'Missing diagnostic commits'
  [[ -z $(git status --porcelain --untracked-files=normal -- ../..) ]] || fail 'Commit changes before a diagnostic build'
- test -x ../obs/connect && test -x ../obs/fetch || fail 'Missing telemetry tools'
- ../obs/connect probe
- python decision.py probe
- python ../test-gate
- curl --max-time 10 -fsS 'http://127.0.0.1:19300/api/datasources/proxy/uid/tempo/api/search?limit=1' >/dev/null
- build
+ sha256sum -c binaries.sha256
+ [[ $(cat revision) == "$(git rev-parse HEAD)" ]] || fail 'Rebuild required'
 fi
 prefix=$(python -c 'import json;print(json.load(open("terraform.tfvars.json"))["prefix"])')
 [[ $prefix =~ ^ora-[0-9a-f]{8}$ ]] || fail 'Invalid prefix'
@@ -104,10 +100,10 @@ cp run.plan "$prefix/plan"
 cp terraform.tfvars.json "$prefix/vars"
 terraform_bin=$(command -v terraform)
 [[ $terraform_bin =~ ^/[a-zA-Z0-9._/-]+$ ]] || fail 'Use terraform on PATH'
-deadline=$(date -u -d '+2 hours' +%s)
+deadline=$(date -u -d '+45 minutes' +%s)
 cp ../expiry.sh "$prefix/expiry.sh"
-cp decision.py "$prefix/decision.py"
-printf '%s\n' '[Unit]' 'Description=Remove temporary OraCache cluster' '[Service]' 'Type=oneshot' 'UMask=0077' 'TimeoutStartSec=30min' "WorkingDirectory=$PWD" "ExecStart=/usr/bin/env -i HOME=$HOME PATH=/usr/bin:/bin XDG_RUNTIME_DIR=%t /bin/bash $PWD/$prefix/expiry.sh $prefix $deadline $terraform_bin $base/.venv/bin/python ask" >"$unitdir/$unit.service"
+
+printf '%s\n' '[Unit]' 'Description=Remove temporary OraCache cluster' '[Service]' 'Type=oneshot' 'UMask=0077' 'TimeoutStartSec=30min' "WorkingDirectory=$PWD" "ExecStart=/usr/bin/env -i HOME=$HOME PATH=/usr/bin:/bin XDG_RUNTIME_DIR=%t /bin/bash $PWD/$prefix/expiry.sh $prefix $deadline $terraform_bin $base/.venv/bin/python" >"$unitdir/$unit.service"
 printf '%s\n' '[Timer]' 'OnCalendar=*-*-* *:*:00' 'Persistent=true' 'AccuracySec=1s' '[Install]' 'WantedBy=timers.target' >"$unitdir/$unit.timer"
 date -ud "@$deadline" '+Cleanup deadline: %F %T UTC'
 systemd-analyze --user verify "$unitdir/$unit.service" "$unitdir/$unit.timer"
@@ -128,9 +124,15 @@ progress(){
 hold(){
  local rc=$?
  trap - EXIT
- progress || :
  printf 'exit=%s\n' "$rc" >"$prefix/finished"
- printf 'Driver exit=%s; independent lease timer remains armed: %s\n' "$rc" "$unit"
+ printf 'Driver exit=%s; cleanup authorized for this ratio run: %s\n' "$rc" "$unit"
+ if [[ -f $prefix/rehearsed && ! -e $prefix/rehearse ]]; then
+   if (( rc == 0 )) || [[ ! -e $prefix/apply.log ]]; then
+     cleanup
+   else
+     printf 'Inspect failure for recovery before explicit destroy. Automatic lease/deadline cleanup remains armed.\n'
+   fi
+ fi
  exit "$rc"
 }
 trap hold EXIT
@@ -147,93 +149,9 @@ bash ../apply.sh "$prefix" "$deadline" >"$prefix/apply.log"
 progress
 python inventory.py
 sha256sum -c "$prefix/binaries.sha256"
-ansible-playbook -f 5 -i hosts.yml -e diagnostic_build=true site.yml | tee "$prefix/deploy.log"
-phase(){
- progress || return 2
- local host=$1 step=$2 label=$3
- ssh -n -F ssh_config -o ServerAliveInterval=20 -o ServerAliveCountMax=4 "$host" /opt/oracache/ycbench -config /opt/oracache/nodes.json -phase "$step" -keys 10000000 -seconds 60 2>&1 | tee "$prefix/$label.log"
-}
-printf 'seed=%s\n' "$seed" | tee "$prefix/seed.log"
-if [[ $seed == warm ]]; then
- phase load-a bootstrap bootstrap
- phase load-a warm warm
-fi
-phase load-a check before
-series(){
- local puts=$1 seconds=$2 label=$3 start region suffix host pid rc=0
- local -a pids=()
- start=$(($(date +%s)+20))
- printf "%s %s\n" "$label" "$start" >>"$prefix/windows"
- printf 'Trial %s start=%s duration=%s puts_per_worker=%s\n' "$label" "$start" "$seconds" "$puts"
- for region in a b; do
-  for worker in 0 1 2 3 4; do
-   suffix=$((worker+1)); if ((worker==0)); then suffix=''; fi
-   host=load$suffix-$region
-   timeout "$((seconds+90))" ssh -n -F ssh_config -o ServerAliveInterval=20 -o ServerAliveCountMax=4 "$host" /opt/oracache/ycbench -config /opt/oracache/nodes.json -keys 10000000 -phase "$region" -worker "$worker" -puts "$puts" -seconds "$seconds" -start "$start" >"$prefix/$label-$host.log" 2>&1 &
-   pids+=("$!")
-  done
- done
- [[ ${#pids[@]} == 10 ]] || return 1
- for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
- phase load-a check "$label-after" || return 2
- return "$rc"
-}
-
-finish(){
- local rc=$?
- trap - EXIT
- set +e
- progress || :
- timeout 360 ../obs/fetch "$prefix" >"$prefix/fetch.log" 2>&1 || timeout 360 ../obs/fetch "$prefix" >"$prefix/retry.log" 2>&1 || rc=3
- ../obs/connect stop
- systemctl --user stop "$prefix-socks" "$prefix-prom"
- if [[ -s $prefix/windows ]]; then
-   progress || :
-   timeout 300 python -u ../obs/archive.py "$prefix" >"$prefix/archive.log" 2>&1 || rc=5
-   python ../obs/verify.py archive "$prefix" 2>&1 | tee "$prefix/validation.log" || rc=5
- fi
- progress || :
- printf 'exit=%s\n' "$rc" >"$prefix/finished"
- printf 'Driver exit=%s; independent lease timer remains armed: %s\n' "$rc" "$unit"
- exit "$rc"
-}
-trap finish EXIT
-
-telemetry_start=$(date +%s)
-../obs/connect
-python ../obs/monitor.py "$prefix"
-systemd-run --user --collect --same-dir -p RuntimeMaxSec=2h --unit="$prefix-socks" /usr/bin/ssh -F ssh_config -o ExitOnForwardFailure=yes -N -D 127.0.0.1:19825 load-a
-systemd-run --user --collect --same-dir -p RuntimeMaxSec=2h --unit="$prefix-prom" "$HOME/artifacts/ora-mon101/usr/bin/prometheus" --config.file="$prefix/prom.yml" --storage.tsdb.path="$prefix/data" --web.listen-address=127.0.0.1:19925
-python - <<'PY'
-import requests,time
-for _ in range(30):
- try:
-  v=requests.get('http://127.0.0.1:19925/api/v1/query',params={'query':'sum(up)'},timeout=3).json()['data']['result']
-  if v and float(v[0]['value'][1])==59:break
- except (requests.RequestException,ValueError,KeyError):pass
- time.sleep(2)
-else:raise SystemExit('scrape incomplete')
-PY
-systemctl --user is-active --quiet yc100-obs
-phase load-a check telecheck
-timeout 120 python -u ../obs/verify.py live "$prefix" "$telemetry_start" | tee "$prefix/probe.log"
-arm(){
- local label=$1 mode=$2 puts=$3 rc=0
- systemctl --user is-active --quiet yc100-obs
- ansible -f 5 -i hosts.yml gateways:storage --become -m command -a "touch /run/ora-arm$mode" >"$prefix/$label-marker.log"
- progress
- series "$puts" 60 "$label" || rc=$?
- ((rc<=1)) || return "$rc"
- python3 - "$prefix" "$label" "$puts" "$rc" <<'PY'
-import sys,re,pathlib
-root,label,puts,rc=sys.argv[1:];files=list(pathlib.Path(root).glob(label+'-load*.log'));assert len(files)==10
-for op,count in [('GET',600000),('PUT',60*int(puts))]:
- rows=[]
- for f in files:
-  [(ok,miss,p99)]=re.findall(rf' {op} planned={count} success=(\d+) .*? Unsent:(\d+) .*? P99:(\d+)',f.read_text());rows.append((int(ok),int(miss),int(p99)))
- ok,miss,p99=zip(*rows);print(label,op,'rc',rc,'ok',sum(ok),'unsent',sum(miss),'errors',10*count-sum(ok)-sum(miss),'p99us',min(p99),max(p99))
-PY
-}
-arm bidi10 1 1000
-arm bidi20 2 2000
-systemctl --user is-active --quiet yc100-obs
+seed_start=$(date +%s)
+export ANSIBLE_PIPELINING=True
+ansible-playbook -f 10 -i hosts.yml -e '{"diagnostic_build":false}' site.yml | tee "$prefix/deploy.log"
+progress
+cp nodes.json hosts.yml "$prefix/"
+python -u ../ratios.py "$prefix" "$deadline" "$seed_start" | tee "$prefix/ratios.log"

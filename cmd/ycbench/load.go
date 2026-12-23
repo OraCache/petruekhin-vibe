@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
-	"math/rand"
+	"math/rand/v2"
 	"sort"
 	"strconv"
 	"sync"
@@ -74,8 +76,9 @@ func warm(c pb.CacheGatewayClient, n int) {
 }
 
 type sample struct {
-	us  int64
-	err string
+	us       int64
+	err      string
+	deadline bool
 }
 type stats struct {
 	OK, Unsent, UnsentLimit, UnsentLate int
@@ -109,61 +112,165 @@ func summary(out []sample) stats {
 	return s
 }
 
-const gets = 10000
+const gets = 10000 // Legacy per-worker GET/s.
 
-func measure(clients []pb.CacheGatewayClient, n, sec, puts int, seed int64, start time.Time) (stats, stats) {
-	rate := gets + puts
-	reads, writes := make([]sample, sec*gets), make([]sample, sec*puts)
+var ops = [2]string{"GET", "PUT"}
+
+type loadPlan struct {
+	gateways, workers, worker int
+	rates                     [2]int
+}
+
+func (p loadPlan) shares() (counts [2]int) {
+	for op, rate := range p.rates {
+		counts[op] = rate / p.workers
+		if p.worker < rate%p.workers {
+			counts[op]++
+		}
+	}
+	return counts
+}
+
+func (p loadPlan) slots(second int, visit func(op, ordinal, gateway, slot int)) {
+	rate := p.rates[0] + p.rates[1]
+	counts := p.shares()
+	var next, phase, tail [2]int
+	for op, n := range p.rates {
+		next[op] = p.worker
+		phase[op] = second*max(1, n%p.gateways) + op
+		tail[op] = p.worker*(n/p.workers) + min(p.worker, n%p.workers)
+	}
+	var ordinal [2]int
+	for ordinal != counts {
+		// Merge this worker's strided GET and PUT ordinals on the regional slot clock.
+		read, write := rate, rate
+		if ordinal[0] < counts[0] {
+			read = next[0] * rate / p.rates[0]
+		}
+		if ordinal[1] < counts[1] {
+			write = ((next[1]+1)*rate - 1) / p.rates[1]
+		}
+		op, slot := 0, read
+		if write < read {
+			op, slot = 1, write
+		}
+		i := ordinal[op]
+		offset := p.worker
+		// Stagger full cycles by worker; the remaining slots share one regional rotation.
+		if i >= counts[op]-counts[op]%p.gateways {
+			offset = tail[op]
+		}
+		visit(op, i, (phase[op]+i+offset)%p.gateways, slot)
+		ordinal[op]++
+		next[op] += p.workers
+	}
+}
+
+func traceKey(seed int64, slot, n int) string {
+	// The region and absolute planned slot, not the gateway or worker, fix the key.
+	return key(int(rand.NewPCG(uint64(seed), uint64(slot)).Uint64() % uint64(n)))
+}
+
+func measure(clients []pb.CacheGatewayClient, p loadPlan, n, sec int, seed int64, start time.Time) (out [2][]sample) {
+	rate := p.rates[0] + p.rates[1]
+	counts := p.shares()
+	for op, count := range counts {
+		out[op] = make([]sample, sec*count)
+	}
 	limit := make(chan struct{}, 16384)
-	rng := rand.New(rand.NewSource(seed))
 	var wg sync.WaitGroup
-	// Accumulate fractional PUT slots to spread non-integral ratios evenly.
-	credit, written := 0, 0
-	for i := range sec * rate {
-		c := clients[i%len(clients)]
-		credit += puts
-		write := credit >= rate
-		var row *sample
-		if write {
-			credit -= rate
-			row = &writes[written]
-			written++
-		} else {
-			row = &reads[i-written]
-		}
-		due := start.Add(time.Second * time.Duration(i) / time.Duration(rate))
-		time.Sleep(time.Until(due))
-		k := key(rng.Intn(n))
-		select {
-		case limit <- struct{}{}:
-		default:
-			row.err = "unsent_limit"
-			continue
-		}
-		wg.Go(func() {
-			defer func() { <-limit }()
-			if time.Since(due) > 100*time.Millisecond {
-				row.err = "unsent_late"
+	for second := range sec {
+		p.slots(second, func(op, ordinal, gateway, slot int) {
+			row := &out[op][second*counts[op]+ordinal]
+			due := start.Add(time.Duration(second)*time.Second + time.Second*time.Duration(slot)/time.Duration(rate))
+			time.Sleep(time.Until(due))
+			select {
+			case limit <- struct{}{}:
+			default:
+				row.err = "unsent_limit"
 				return
 			}
-			ctx, cancel := context.WithDeadline(context.Background(), due.Add(time.Second))
-			defer cancel()
-			var err error
-			if write {
-				err = put(ctx, c, k, false)
-			} else {
-				_, err = get(ctx, c, k)
-			}
-			row.us = time.Since(due).Microseconds()
-			if err != nil {
-				if st, ok := status.FromError(err); ok {
-					row.err = fmt.Sprintf("%s:%q", st.Code(), st.Message())
-				} else {
-					row.err = err.Error()
+			wg.Go(func() {
+				defer func() { <-limit }()
+				if time.Since(due) > 100*time.Millisecond {
+					row.err = "unsent_late"
+					return
 				}
-			}
+				ctx, cancel := context.WithDeadline(context.Background(), due.Add(time.Second))
+				defer cancel()
+				k := traceKey(seed, second*rate+slot, n)
+				c := clients[gateway]
+				var err error
+				if op == 1 {
+					err = put(ctx, c, k, false)
+				} else {
+					_, err = get(ctx, c, k)
+				}
+				row.us = time.Since(due).Microseconds()
+				if err != nil {
+					st, ok := status.FromError(err)
+					if !ok {
+						st = status.FromContextError(err)
+					}
+					if ok || st.Code() != codes.Unknown {
+						row.err = fmt.Sprintf("%s:%q", st.Code(), st.Message())
+						row.deadline = st.Code() == codes.DeadlineExceeded
+					} else {
+						row.err = err.Error()
+					}
+				}
+			})
 		})
 	}
 	wg.Wait()
-	return summary(reads), summary(writes)
+	return out
+}
+
+type pair struct {
+	Gateway  string `json:"gateway"`
+	Worker   int    `json:"worker"`
+	Region   string `json:"region"`
+	Op       string `json:"op"`
+	Second   int    `json:"second"`
+	Planned  int    `json:"planned"`
+	OK       int    `json:"ok"`
+	Failed   int    `json:"failed"`
+	Unsent   int    `json:"unsent"`
+	Deadline int    `json:"deadline"`
+}
+
+func writePairs(w io.Writer, names []string, region string, worker int, p loadPlan, sec int, out [2][]sample) error {
+	enc := json.NewEncoder(w)
+	counts := p.shares()
+	for second := range sec {
+		rows := make([][2]pair, len(names))
+		p.slots(second, func(op, ordinal, gateway, _ int) {
+			row := &rows[gateway][op]
+			row.Planned++
+			s := out[op][second*counts[op]+ordinal]
+			switch s.err {
+			case "":
+				row.OK++
+			case "unsent_late", "unsent_limit":
+				row.Unsent++
+			default:
+				row.Failed++
+				if s.deadline {
+					row.Deadline++
+				}
+			}
+		})
+		for i, byOp := range rows {
+			for op, row := range byOp {
+				row.Gateway, row.Worker, row.Region, row.Op, row.Second = names[i], worker, region, ops[op], second
+				if _, err := io.WriteString(w, "PAIR "); err != nil {
+					return err
+				}
+				if err := enc.Encode(row); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

@@ -8,6 +8,9 @@ flock -w 30 8
 (( $(date +%s) + 1800 < deadline )) || { echo 'Provisioning window expired' >&2; exit 1; }
 [[ -f active && -f $prefix/rehearsed && ! -e $prefix/rehearse && ! -e $prefix/stop && ! -e $prefix/verified ]]
 cmp terraform.tfvars.json "$prefix/vars"
+# Only the 79-host matrix driver stages a fresh build manifest for this prefix.
+sha256sum -c "$prefix/binaries.sha256"
+cmp run.plan "$prefix/plan"
 systemctl --user is-enabled --quiet "$prefix-expire.timer"
 [[ $(systemctl --user show "$prefix-expire.timer" -p SubState --value) == waiting ]]
 exec timeout --signal=INT --kill-after=3m 25m terraform apply -input=false -no-color run.plan

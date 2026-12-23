@@ -18,16 +18,22 @@
         that:
           - groups.control == ['cp']
           - groups.storage | select('match', '^[ab]-[0-7]-[123]$') | list | length == 48
-          - groups.gateways | select('match', '^gw[2-5]?-[ab]$') | list | length == 10
+          - groups.gateways | select('match', '^gw([2-9]|10)?-[ab]$') | list | length == 20
           - groups.generators | select('match', '^load[2-5]?-[ab]$') | list | length == 10
-          - ansible_play_hosts_all | length == 69
-          - ansible_play_hosts_all | map('extract', hostvars, 'private_ip') | unique | length == 69
+          - ansible_play_hosts_all | length == 79
+          - ansible_play_hosts_all | map('extract', hostvars, 'private_ip') | unique | length == 79
           - (playbook_dir ~ '/bin/' ~ item) is file
           - (playbook_dir ~ '/nodes.json') is file
       loop: "{{ binaries.values() | list }}"
 
+    - name: Establish the shared jump connection before parallel SSH
+      wait_for_connection:
+        timeout: 120
+      when: inventory_hostname == 'load-a'
+
     - wait_for_connection:
         timeout: 120
+      when: inventory_hostname != 'load-a'
 
     - name: Reject sshd settings that force reverse forwards onto public interfaces
       command: /usr/sbin/sshd -T -C user=ubuntu,addr={{ hostvars['load-a'].private_ip }},host=load-a,laddr={{ private_ip }},lport=22
@@ -47,16 +53,18 @@
         state: directory
         mode: '0755'
 
-    - copy:
-        src: bin/{{ binary }}
-        dest: /opt/oracache/{{ binary }}
+    - name: Stage both binaries on all gateway and load hosts
+      copy:
+        src: bin/{{ item }}
+        dest: /opt/oracache/{{ item }}
         mode: '0755'
+      loop: "{{ ['api-gateway', 'ycbench'] if inventory_hostname in groups.gateways + groups.generators else [binary] }}"
 
     - copy:
         src: nodes.json
         dest: /opt/oracache/nodes.json
         mode: '0644'
-      when: inventory_hostname in groups.generators
+      when: inventory_hostname in groups.gateways + groups.generators
 
     - template:
         src: cp.json.j2
@@ -103,17 +111,15 @@
       delay: 2
       when: inventory_hostname in groups.storage
 
-    - name: Wait for gateways to load routes and see every diagnostic read and write leader
+    - name: Wait for gateways to see every read and write leader
       uri:
         url: http://{{ private_ip }}:9466/routes
         use_proxy: false
         timeout: 3
       register: gateway
       until: >-
-        gateway.status == 200 and gateway.json.revision > 0 and gateway.json.partition_count > 0 and
-        (not (diagnostic_build | default(false) | bool) or
-         (gateway.json.partition_count == 8 and gateway.json.read_routes | length == 8 and
-          gateway.json.write_routes | length == 8))
+        gateway.status == 200 and gateway.json.revision > 0 and gateway.json.partition_count == 8 and
+        gateway.json.read_routes | length == 8 and gateway.json.write_routes | length == 8
       retries: 30
       delay: 1
       when: inventory_hostname in groups.gateways

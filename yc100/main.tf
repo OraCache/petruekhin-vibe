@@ -5,8 +5,9 @@ locals {
     for t in setproduct(keys(local.zones), range(8), range(1, 4)) :
     join("-", t) => { region = t[0], cores = 4, ram = 32 }
     }, {
-    for t in setproduct(keys(local.zones), ["gw", "load"], ["", "2", "3", "4", "5"]) :
-    "${t[1]}${t[2]}-${t[0]}" => { region = t[0], cores = t[1] == "gw" ? 4 : 2, ram = 8 }
+    for t in setproduct(keys(local.zones), ["gw", "load"], range(1, 11)) :
+    "${t[1]}${t[2] == 1 ? "" : tostring(t[2])}-${t[0]}" => { region = t[0], cores = 2, ram = 8 }
+    if t[1] == "gw" || t[2] <= 5
     }, {
     cp = { region = "a", cores = 2, ram = 8 }
   })

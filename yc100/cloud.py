@@ -15,9 +15,9 @@ ZONES = {"a": "ru-central1-a", "b": "ru-central1-d"}
 CIDRS = {"a": "10.82.10.0/24", "b": "10.82.11.0/24"}
 NODES = {"cp": ("a", 2, 8)}
 for region in ZONES:
-    for suffix in ("", "2", "3", "4", "5"):
-        NODES[f"gw{suffix}-{region}"] = (region, 4, 8)
-        NODES[f"load{suffix}-{region}"] = (region, 2, 8)
+    for role, count in (("gw", 10), ("load", 5)):
+        for suffix in ("", *range(2, count + 1)):
+            NODES[f"{role}{suffix}-{region}"] = (region, 2, 8)
     for shard in range(8):
         for replica in range(1, 4):
             NODES[f"{region}-{shard}-{replica}"] = (region, 4, 32)
@@ -123,7 +123,7 @@ def guard(c, plan):
         require(change["actions"] == ["create"] and change["after"]["folder_id"] == c["folder_id"],
                 f"unexpected action or folder: {x['address']}")
         resources[x["address"]] = change["after"]
-    require(len(changes) == len(resources) == 73, "expected 73 distinct creates")
+    require(len(changes) == len(resources) == 83, "expected 83 distinct creates")
     require(resources["yandex_vpc_network.run"]["name"] == prefix, "wrong network")
     for r, zone in ZONES.items():
         subnet = resources[f'yandex_vpc_subnet.run["{r}"]']
@@ -164,7 +164,7 @@ def guard(c, plan):
                 and boot["size"] == 24 and boot["type"] == "network-ssd"
                 and interface["nat"] is (node == "load-a") and not vm["service_account_id"]
                 and vm["metadata"]["ssh-keys"] == "ubuntu:" + key, f"unexpected settings: {node}")
-    print(prefix, "73 creates, 69 preemptible VMs, NAT only on load-a")
+    print(prefix, "83 creates, 79 preemptible VMs, NAT only on load-a")
 
 
 def main():
