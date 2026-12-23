@@ -3,6 +3,21 @@ set -euo pipefail
 prefix=$1 deadline=$2 tf=$3 python=$4
 [[ $prefix =~ ^ora-[0-9a-f]{8}$ && $deadline =~ ^[0-9]+$ ]]
 [[ -f active && ! -f $prefix/verified ]] || exit 0
+# In ask mode the lease and runtime cap request a decision, not permission to destroy.
+# Empty rehearsal and an explicit manual stop do not require a second confirmation.
+if [[ ${5:-} == ask && ! -e $prefix/stop && ! -e $prefix/rehearse && ! -e $prefix/closing ]]; then
+  cmp terraform.tfvars.json "$prefix/vars"
+  now=$(date +%s)
+  last=$(stat -c %Y "$prefix/lease")
+  if [[ -e $prefix/finished || -e $prefix/asked ]] || (( now >= last + 1200 || now >= deadline - 720 )); then
+    answer=$("$python" "$prefix/decision.py" "$prefix")
+    [[ $answer == expired && ! -e $prefix/keep ]] || exit 0
+    touch "$prefix/closing"
+  else
+    # Do not let a clock change between the two checks bypass the gate.
+    guarded=yes
+  fi
+fi
 # Only the diagnostic driver opts into a renewable lease. Never move the hard deadline.
 if [[ -f $prefix/lease ]]; then
   now=$(date +%s)
@@ -18,6 +33,7 @@ if [[ -f $prefix/lease ]]; then
     fi
     exit 0
   fi
+  [[ ${guarded:-} != yes ]] || exit 0
   if [[ -e $prefix/closing ]] || (( now >= last + 1200 || now >= deadline )); then
     touch "$prefix/closing"
     deadline=0
@@ -27,6 +43,10 @@ if [[ ! -e $prefix/stop && ! -e $prefix/rehearse ]] && (( $(date +%s) < deadline
 exec 8>.provision
 flock -w 300 8
 cmp terraform.tfvars.json "$prefix/vars"
+if [[ ${5:-} == ask && ! -e $prefix/stop && ! -e $prefix/rehearse && ! -e $prefix/destroying ]]; then
+  [[ $("$python" "$prefix/decision.py" "$prefix") == expired && ! -e $prefix/keep ]] || exit 0
+  touch "$prefix/destroying"
+fi
 # Recheck under the apply lock: an early timer tick may overlap rehearsal.
 mark=verified
 if [[ ! -e $prefix/stop ]] && (( $(date +%s) < deadline )); then

@@ -74,6 +74,7 @@ PY
  [[ -z $(git status --porcelain --untracked-files=normal -- ../..) ]] || fail 'Commit changes before a diagnostic build'
  test -x ../obs/connect && test -x ../obs/fetch || fail 'Missing telemetry tools'
  ../obs/connect probe
+ python decision.py probe
  curl --max-time 10 -fsS 'http://127.0.0.1:19300/api/datasources/proxy/uid/tempo/api/search?limit=1' >/dev/null
  build
 fi
@@ -104,7 +105,8 @@ terraform_bin=$(command -v terraform)
 [[ $terraform_bin =~ ^/[a-zA-Z0-9._/-]+$ ]] || fail 'Use terraform on PATH'
 deadline=$(date -u -d '+2 hours' +%s)
 cp ../expiry.sh "$prefix/expiry.sh"
-printf '%s\n' '[Unit]' 'Description=Remove temporary OraCache cluster' '[Service]' 'Type=oneshot' 'UMask=0077' 'TimeoutStartSec=30min' "WorkingDirectory=$PWD" "ExecStart=/usr/bin/env -i HOME=$HOME PATH=/usr/bin:/bin /bin/bash $PWD/$prefix/expiry.sh $prefix $deadline $terraform_bin $base/.venv/bin/python" >"$unitdir/$unit.service"
+cp decision.py "$prefix/decision.py"
+printf '%s\n' '[Unit]' 'Description=Remove temporary OraCache cluster' '[Service]' 'Type=oneshot' 'UMask=0077' 'TimeoutStartSec=30min' "WorkingDirectory=$PWD" "ExecStart=/usr/bin/env -i HOME=$HOME PATH=/usr/bin:/bin /bin/bash $PWD/$prefix/expiry.sh $prefix $deadline $terraform_bin $base/.venv/bin/python ask" >"$unitdir/$unit.service"
 printf '%s\n' '[Timer]' 'OnCalendar=*-*-* *:*:00' 'Persistent=true' 'AccuracySec=1s' '[Install]' 'WantedBy=timers.target' >"$unitdir/$unit.timer"
 date -ud "@$deadline" '+Cleanup deadline: %F %T UTC'
 systemd-analyze --user verify "$unitdir/$unit.service" "$unitdir/$unit.timer"
@@ -126,6 +128,7 @@ hold(){
  local rc=$?
  trap - EXIT
  progress || :
+ printf 'exit=%s\n' "$rc" >"$prefix/finished"
  printf 'Driver exit=%s; independent lease timer remains armed: %s\n' "$rc" "$unit"
  exit "$rc"
 }
@@ -189,6 +192,7 @@ finish(){
    python ../obs/verify.py archive "$prefix" 2>&1 | tee "$prefix/validation.log" || rc=5
  fi
  progress || :
+ printf 'exit=%s\n' "$rc" >"$prefix/finished"
  printf 'Driver exit=%s; independent lease timer remains armed: %s\n' "$rc" "$unit"
  exit "$rc"
 }
