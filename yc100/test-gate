@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Exercise matrix's ask gate with isolated HOME, synthetic DM history and no cloud CLI."""
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+src = Path(__file__).resolve().parent
+unit = (src / 'matrix').read_text().split('ExecStart=', 1)[1].split('"', 1)[0]
+env, args = unit.split(' /bin/bash ')
+assert env == '/usr/bin/env -i HOME=$HOME PATH=/usr/bin:/bin XDG_RUNTIME_DIR=%t'
+assert args == '$PWD/$prefix/expiry.sh $prefix $deadline $terraform_bin $base/.venv/bin/python ask'
+# systemd-run does not expand unit specifiers in transient ExecStart arguments.
+runtime = subprocess.check_output(['systemd-path', 'user-runtime'], text=True).strip()
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    run = home / 'ora-00000000'
+    run.mkdir()
+    for path in (home/'active', home/'terraform.tfvars.json', run/'vars', run/'lease', run/'finished'):
+        path.touch()
+    shutil.copy(src/'work/decision.py', run)
+    shutil.copy(src/'expiry.sh', run)
+    (home/'.hermes').mkdir()
+    db = sqlite3.connect(home/'.hermes/state.db')
+    db.executescript("""
+        CREATE TABLE sessions(id,source,chat_id,user_id,chat_type);
+        CREATE TABLE messages(session_id,role,platform_message_id);
+        INSERT INTO messages VALUES(1,'user',100);
+    """)
+    # Use the helper's configured chat only inside the synthetic database.
+    import runpy
+    chat = runpy.run_path(str(run/'decision.py'))['CHAT']
+    db.execute("INSERT INTO sessions VALUES(1,'telegram',?,?,'dm')", (chat, chat))
+    db.commit()
+    notifier = home/'.local/bin/hermes'
+    notifier.parent.mkdir(parents=True)
+    notifier.write_text('#!/bin/sh\ntest -f deliver || exit 1\necho sent >> sent\n')
+    notifier.chmod(0o700)
+    destroy = home/'mock-terraform'
+    destroy.write_text('#!/bin/sh\ntest "$1" = destroy || exit 1\necho destroy >> calls\n')
+    destroy.chmod(0o700)
+    (home/'cloud.py').write_text('import sys; assert sys.argv[1:] == ["verify"]')
+    cmd = ['systemd-run','--user','--wait','--quiet','--collect','--pipe','--same-dir',
+           *env.replace('%t', runtime).replace('$HOME', tmp).split(), '/bin/bash',
+           str(run/'expiry.sh'), run.name, str(int(time.time()+7200)), str(destroy), sys.executable, 'ask']
+    assert f'HOME={tmp}' in cmd and cmd.count('-i') == 1
+
+    def tick(fail=False, cleaned=False):
+        p = subprocess.run(cmd, cwd=home, capture_output=True, text=True, timeout=15)
+        assert (p.returncode != 0) == fail, p.stderr
+        assert (run/'verified').exists() == cleaned and (home/'calls').exists() == cleaned
+
+    tick(fail=True)
+    assert not (run/'asked').exists()
+    (home/'deliver').touch()
+    tick()
+    assert (run/'asked').read_text().split()[0] == '100'
+    (run/'asked').write_text(f'100 {time.time()-590}')
+    tick()
+    (run/'asked').write_text(f'100 {time.time()-605}')
+    db.execute("INSERT INTO messages VALUES(1,'user',101)")
+    db.commit()
+    tick()
+    assert (run/'keep').exists()
+    (run/'asked').write_text(f'101 {time.time()-605}')
+    tick()
+    (run/'keep').unlink()  # Reset only the synthetic hold for the independent silence case.
+    tick(cleaned=True)
+    tick(cleaned=True)
+    assert (home/'calls').read_text().splitlines() == ['destroy']
+    assert (home/'sent').read_text().splitlines() == ['sent']
+    db.close()
+print('PASS: delivery failure, one prompt, 590s hold, reply, keep, 605s silence, one mock destroy')

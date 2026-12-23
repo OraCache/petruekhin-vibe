@@ -75,6 +75,7 @@ PY
  test -x ../obs/connect && test -x ../obs/fetch || fail 'Missing telemetry tools'
  ../obs/connect probe
  python decision.py probe
+ python ../test-gate
  curl --max-time 10 -fsS 'http://127.0.0.1:19300/api/datasources/proxy/uid/tempo/api/search?limit=1' >/dev/null
  build
 fi
@@ -106,7 +107,7 @@ terraform_bin=$(command -v terraform)
 deadline=$(date -u -d '+2 hours' +%s)
 cp ../expiry.sh "$prefix/expiry.sh"
 cp decision.py "$prefix/decision.py"
-printf '%s\n' '[Unit]' 'Description=Remove temporary OraCache cluster' '[Service]' 'Type=oneshot' 'UMask=0077' 'TimeoutStartSec=30min' "WorkingDirectory=$PWD" "ExecStart=/usr/bin/env -i HOME=$HOME PATH=/usr/bin:/bin /bin/bash $PWD/$prefix/expiry.sh $prefix $deadline $terraform_bin $base/.venv/bin/python ask" >"$unitdir/$unit.service"
+printf '%s\n' '[Unit]' 'Description=Remove temporary OraCache cluster' '[Service]' 'Type=oneshot' 'UMask=0077' 'TimeoutStartSec=30min' "WorkingDirectory=$PWD" "ExecStart=/usr/bin/env -i HOME=$HOME PATH=/usr/bin:/bin XDG_RUNTIME_DIR=%t /bin/bash $PWD/$prefix/expiry.sh $prefix $deadline $terraform_bin $base/.venv/bin/python ask" >"$unitdir/$unit.service"
 printf '%s\n' '[Timer]' 'OnCalendar=*-*-* *:*:00' 'Persistent=true' 'AccuracySec=1s' '[Install]' 'WantedBy=timers.target' >"$unitdir/$unit.timer"
 date -ud "@$deadline" '+Cleanup deadline: %F %T UTC'
 systemd-analyze --user verify "$unitdir/$unit.service" "$unitdir/$unit.timer"
