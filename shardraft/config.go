@@ -49,6 +49,8 @@ const (
 // return promptly and be safe to call on the owner loop or transport workers.
 // An observer may also implement RecordSnapshotSendError() for the subset of
 // send errors that occurred while sending snapshots.
+// Optional RecordQueueDrop(int) receives the encoded message size (not streamed
+// image bytes) when a full local queue rejects a message before transport.
 // ObserveCommandDuration(string, time.Duration) is optional and receives a
 // fixed command category and the time spent applying it on the owner loop.
 type Observer interface {

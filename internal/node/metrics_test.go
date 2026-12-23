@@ -94,6 +94,12 @@ func TestRaftCommandApplyMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, name := range []string{"oracache_raft_transport_queue_drops_total", "oracache_raft_transport_queue_dropped_bytes_total"} {
+		samples := families[name].GetMetric()
+		if len(samples) != 1 || samples[0].Counter == nil || samples[0].Counter.GetValue() != 0 {
+			t.Fatalf("missing or nonzero idle counter %s", name)
+		}
+	}
 	got := map[string]uint64{}
 	for _, m := range families["oracache_raft_command_apply_duration_seconds"].GetMetric() {
 		labels := map[string]string{}
