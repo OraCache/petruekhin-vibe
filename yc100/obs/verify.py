@@ -1,4 +1,5 @@
 """Fail closed on stale telemetry or incomplete local diagnostics."""
+import base64
 import json
 from pathlib import Path
 import re
@@ -83,8 +84,15 @@ def archive(root):
             for kind in ('cpu', 'alloc_space', 'inuse_space'):
                 if not any(profile_ok(json.loads(f.read_text())) for f in d.glob(f'{svc}-*-{kind}.json')):
                     errors.append(f'{label} {svc}: missing {kind}')
-        saved = {f.stem for f in d.glob('*.json') if re.fullmatch('[a-f0-9]{32}', f.stem)
-                 and next(spans(json.loads(f.read_text())), None)}
+        # Tempo search may omit leading zeros. Preserve the manifest ID and verify the actual span IDs.
+        saved = set()
+        for f in d.glob('*.json'):
+            if not re.fullmatch('[a-f0-9]{1,32}', f.stem):
+                continue
+            ids = {base64.b64decode(span['traceId'], validate=True).hex()
+                   for _, _, span in spans(json.loads(f.read_text()))}
+            if ids == {f.stem.zfill(32)} and int(f.stem, 16):
+                saved.add(f.stem)
         manifest = d/'requested.txt'
         requested = set(manifest.read_text().split()) if manifest.exists() else set()
         print(label, 'traces with spans:', len(saved), 'missing:', len(requested-saved))
