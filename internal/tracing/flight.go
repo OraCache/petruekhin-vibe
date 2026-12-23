@@ -20,21 +20,22 @@ const (
 	flightCooldown = 10 * time.Second
 )
 
-// FlightOption captures up to three execution traces in each armed window.
-func FlightOption() grpc.ServerOption {
+// WithFlight captures up to three execution traces in each armed window.
+// Wrap the per-request interceptor so unary calls and bidi items share one recorder.
+func WithFlight(metrics grpc.UnaryServerInterceptor) grpc.UnaryServerInterceptor {
 	path := os.Getenv("ORA_FLIGHT_PATH")
 	if path == "" {
-		return grpc.EmptyServerOption{}
+		return metrics
 	}
 	path, err := filepath.Abs(path)
 	if err != nil {
 		slog.Error("flight path", "error", err)
-		return grpc.EmptyServerOption{}
+		return metrics
 	}
 	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: 3 * time.Second, MaxBytes: 32 << 20})
 	if err := fr.Start(); err != nil {
 		slog.Error("flight start", "error", err)
-		return grpc.EmptyServerOption{}
+		return metrics
 	}
 
 	var active atomic.Int32
@@ -52,7 +53,7 @@ func FlightOption() grpc.ServerOption {
 			snapshot.write(fr, path)
 		}
 	}()
-	return grpc.ChainUnaryInterceptor(flightInterceptor(active.Load, snapshots))
+	return flightInterceptor(active.Load, snapshots, metrics)
 }
 
 func flightArm() int32 {
@@ -78,14 +79,14 @@ func (w flightWindow) next(now time.Time, elapsed time.Duration) (flightWindow, 
 	return flightWindow{slot: w.slot + 1, latency: elapsed, at: now}, true
 }
 
-func flightInterceptor(active func() int32, snapshots chan<- flightSnapshot) grpc.UnaryServerInterceptor {
+func flightInterceptor(active func() int32, snapshots chan<- flightSnapshot, metrics grpc.UnaryServerInterceptor) grpc.UnaryServerInterceptor {
 	var windows [2]atomic.Pointer[flightWindow]
 	for i := range windows {
 		windows[i].Store(&flightWindow{})
 	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		start := time.Now()
-		res, err := next(ctx, req)
+		res, err := metrics(ctx, req, info, next)
 		now := time.Now()
 		elapsed := now.Sub(start)
 		if elapsed < 100*time.Millisecond {

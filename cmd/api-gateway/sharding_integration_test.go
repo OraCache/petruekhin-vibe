@@ -23,6 +23,7 @@ import (
 	"github.com/OraCache/oracache/internal/statestore"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -35,6 +36,11 @@ const shardingSnapshotEntries = 64
 // Real CP, two public Gateways and four three-voter groups, each replica
 // with its own gRPC and HTTP Raft listeners.
 func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration, protected bool) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
+	t.Helper()
+	return startTracedShardingCluster(t, ctx, master, secondary, poll, protected, nil)
+}
+
+func startTracedShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration, protected bool, tp trace.TracerProvider) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cpLis := raftTestListener(t)
@@ -65,7 +71,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 				rc = replication.Config{SourceRegion: "a", SourceGroupID: fmt.Sprintf("a%d", shard)}
 			}
 			for i, p := range peers {
-				n, err := node.New(node.Config{BucketRouting: true, Idempotency: node.IdempotencyConfig{Enabled: region.ID == "a" && protected}, NodeID: p.NodeID, Region: region.ID, GroupID: group, ShardID: shard, PeerID: p.ID, Peers: peers,
+				n, err := node.New(node.Config{TracerProvider: tp, BucketRouting: true, Idempotency: node.IdempotencyConfig{Enabled: region.ID == "a" && protected}, NodeID: p.NodeID, Region: region.ID, GroupID: group, ShardID: shard, PeerID: p.ID, Peers: peers,
 					GRPCListener: rpc[i], RaftListener: raft[i], CPAddr: cpLis.Addr().String(), HeartbeatInterval: 100 * time.Millisecond,
 					ConfigPullInterval: poll, TickInterval: 30 * time.Millisecond, ElectionTicks: 20, Replication: rc, Store: storage, SnapshotEntries: shardingSnapshotEntries, Logger: log})
 				if err != nil {
@@ -109,7 +115,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 		})
 		go poller.Run(ctx)
 		lis := raftTestListener(t)
-		_, stop := serveGateway(lis, poller, cpmetrics.NewRegistry(), log, nil)
+		_, stop := serveGateway(lis, poller, cpmetrics.NewRegistry(), log, tp)
 		t.Cleanup(stop)
 		return raftTestClient(t, lis)
 	}

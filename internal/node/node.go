@@ -357,8 +357,8 @@ func New(cfg Config) (*Node, error) {
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	// Direct GET borrows arena bytes until gRPC marshals them; interceptors must not mutate or retain responses.
-	rpcMetrics := cpmetrics.CacheRPCInterceptor(metrics.Prometheus())
-	n.grpcSrv = grpc.NewServer(tracing.ServerOption(cfg.TracerProvider), tracing.FlightOption(), grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
+	rpcMetrics := tracing.WithFlight(cpmetrics.CacheRPCInterceptor(metrics.Prometheus()))
+	n.grpcSrv = grpc.NewServer(tracing.ServerOption(cfg.TracerProvider), grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
 		rpcMetrics, n.requireCacheRoute, n.identifyProtectedResult,
 	))
 	gateway := &cacheServer{CacheGatewayServer: shardraft.GatewayServer(n.inst), n: n}

@@ -4,6 +4,8 @@ import (
 	"context"
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	b "github.com/OraCache/oracache/internal/bidi"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -131,6 +133,14 @@ func (p *streamCl) call(ctx context.Context, x *b.Req) (*b.Resp, error) {
 		return nil, status.Error(codes.Internal, "route missing")
 	}
 	x.Route = []byte(v[0])
+	if parent := trace.SpanFromContext(ctx); parent.SpanContext().IsSampled() {
+		tracer := parent.TracerProvider().Tracer("oracache/bidi")
+		child, span := tracer.Start(ctx, "bidi.request", trace.WithSpanKind(trace.SpanKindClient))
+		defer span.End()
+		carrier := propagation.MapCarrier{}
+		propagation.TraceContext{}.Inject(child, carrier)
+		x.Traceparent, x.Tracestate = carrier["traceparent"], carrier["tracestate"]
+	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)

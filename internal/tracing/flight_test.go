@@ -56,7 +56,12 @@ func TestFlightSnapshots(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "flight.trace")
 	var active int32
 	snapshots := make(chan flightSnapshot, 6)
-	intercept := flightInterceptor(func() int32 { return active }, snapshots)
+	calls := 0
+	metrics := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		calls++
+		return next(ctx, req)
+	}
+	intercept := flightInterceptor(func() int32 { return active }, snapshots, metrics)
 	rpc := func(id byte, flags otel.TraceFlags, delay time.Duration) string {
 		sc := otel.NewSpanContext(otel.SpanContextConfig{TraceID: otel.TraceID{id}, SpanID: otel.SpanID{1}, TraceFlags: flags})
 		ctx := otel.ContextWithSpanContext(t.Context(), sc)
@@ -77,6 +82,9 @@ func TestFlightSnapshots(t *testing.T) {
 	rpc(5, otel.FlagsSampled, 120*time.Millisecond) // cooldown
 	active = 2
 	id2 := rpc(6, otel.FlagsSampled, 110*time.Millisecond)
+	if calls != 6 {
+		t.Fatalf("metrics saw %d calls, want 6", calls)
+	}
 	close(snapshots)
 	for snapshot := range snapshots {
 		snapshot.write(fr, path)

@@ -4,6 +4,9 @@ import (
 	"context"
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	b "github.com/OraCache/oracache/internal/bidi"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -27,7 +30,8 @@ func registerBench(s *grpc.Server, c *cacheServer, m grpc.UnaryServerInterceptor
 	}
 }
 func (p *benchServer) Run(s b.Pipe_RunServer) error {
-	ctx, cancel := context.WithCancel(s.Context())
+	// Even an unsampled item must not inherit the shared stream's span.
+	ctx, cancel := context.WithCancel(trace.ContextWithSpanContext(s.Context(), trace.SpanContext{}))
 	defer cancel()
 	q := make(chan *b.Resp, 4096)
 	sem := make(chan struct{}, 4096)
@@ -101,6 +105,14 @@ func (p *benchServer) one(ctx context.Context, x *b.Req, received time.Time) *b.
 	if x.Put != nil {
 		method = pb.CacheGateway_Put_FullMethodName
 		r = x.Put
+	}
+	if x.Traceparent != "" {
+		ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": x.Traceparent, "tracestate": x.Tracestate})
+		if tp := p.c.n.cfg.TracerProvider; tp != nil && trace.SpanContextFromContext(ctx).IsSampled() {
+			var span trace.Span
+			ctx, span = tp.Tracer("oracache/bidi").Start(ctx, "bidi.handle", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("rpc.method", method)))
+			defer span.End()
+		}
 	}
 	info := &grpc.UnaryServerInfo{Server: p.c, FullMethod: method}
 	h := func(ctx context.Context, _ any) (any, error) {

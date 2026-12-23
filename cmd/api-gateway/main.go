@@ -161,8 +161,8 @@ func main() {
 
 func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger, tp trace.TracerProvider) (<-chan error, func()) {
 	forwarder := &gateway.Forwarder{TracerProvider: tp, Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
-	rpcMetrics := cpmetrics.CacheRPCInterceptor(metrics.Prometheus())
-	server := grpc.NewServer(gateway.WireServer(), tracing.ServerOption(tp), tracing.FlightOption(), grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(rpcMetrics))
+	rpcMetrics := tracing.WithFlight(cpmetrics.CacheRPCInterceptor(metrics.Prometheus()))
+	server := grpc.NewServer(gateway.WireServer(), tracing.ServerOption(tp), grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(rpcMetrics))
 	gatewayv1.RegisterCacheGatewayServer(server, forwarder)
 	gateway.RegisterFront(server, forwarder, rpcMetrics)
 	if poller.Admin != nil {
