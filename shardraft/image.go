@@ -304,6 +304,8 @@ func snapshotBody(ctx context.Context, message []byte, image SnapshotImage) (io.
 // installs the image only if Raft accepts the snapshot. Rejected, truncated,
 // cancelled and timed-out transfers leave no trace. One transfer is accepted at
 // a time.
+// In opt-in stream recovery the owner instead fences access and releases the
+// old arena before decoding. A failed transfer leaves the fence in place.
 func (n *Instance) ReceiveSnapshot(ctx context.Context, group string, body io.Reader, length int64) error {
 	if group != n.wireGroup {
 		return status.Error(codes.InvalidArgument, "wrong Raft group or incompatible FSM configuration")
@@ -363,6 +365,18 @@ func (n *Instance) ReceiveSnapshot(ctx context.Context, group string, body io.Re
 	}
 	staged := stagedSnapshot{msg: m, id: meta.Image.ID, size: size}
 	if n.cfg.SnapshotDir == "" {
+		if n.cfg.StreamRecovery {
+			if meta.Version == 2 && (meta.IdempotencyPolicy == "" || meta.IdempotencyPolicy != n.cfg.IdempotencyPolicy) {
+				return status.Error(codes.InvalidArgument, "incompatible snapshot policy")
+			}
+			if err := n.validateStreamRegistry(meta, md); err != nil {
+				return status.Error(codes.InvalidArgument, err.Error())
+			}
+			if err := n.offerStream(ctx, m); err != nil {
+				return err
+			}
+			runtime.GC()
+		}
 		staged.image, err = machine.ReadImage(ctx, body, size)
 	} else {
 		stop := context.AfterFunc(n.workerCtx, cancel)

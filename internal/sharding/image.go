@@ -69,6 +69,7 @@ func (img *stateImage) WriteImage(ctx context.Context, w io.Writer) error {
 }
 
 // ReleaseForRestore is owner-only and irreversible after Raft accepts a disk image.
+// In stream mode the owner must fence all application access before calling it.
 func (m *machine) ReleaseForRestore() {
 	m.data.ReleaseForRestore()
 	clear(m.slots[:])

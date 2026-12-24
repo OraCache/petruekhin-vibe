@@ -587,3 +587,91 @@ func TestStreamUsesWireGroupAndRespectsLogicalCut(t *testing.T) {
 		t.Fatalf("send errors total=%d snapshots=%d, want 2 and 1", observer.total, observer.snapshots)
 	}
 }
+
+func TestStreamRecoveryWaitsForOutgoingImage(t *testing.T) {
+	r := newReceiver(t, func(c *Config) { c.StreamRecovery = true })
+	hb, _ := (&raftpb.Message{Type: raftpb.MsgHeartbeat, From: 1, To: 3, Term: 2, Commit: 3, Index: 50}).Marshal()
+	if err := r.n.Step(t.Context(), "g", hb); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "leader recognized", func() bool { return r.n.Status().LeaderID == 1 })
+	r.stop(t) // exercise the owner transition synchronously
+	m := placeholder(t, testImageID, 50, 2)
+	m.Commit = 50
+	r.n.sendingImage[2] = true
+	if r.n.beginStream(m) == nil || r.m.releases != 0 {
+		t.Fatal("released arena still pinned by a queued or in-flight snapshot")
+	}
+	delete(r.n.sendingImage, 2)
+	if err := r.n.beginStream(m); err != nil || r.m.releases != 1 {
+		t.Fatal("did not unblock after send", err)
+	}
+}
+
+func TestStreamRecoveryValidatesBeforeReleaseAndFencesPartialState(t *testing.T) {
+	path := t.TempDir() + "/restart"
+	r := newReceiver(t, func(c *Config) { c.StreamRecovery = true; c.RestartPath = path })
+	step := func(m raftpb.Message) {
+		t.Helper()
+		data, err := m.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.n.Step(t.Context(), "g", data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(raftpb.Message{Type: raftpb.MsgHeartbeat, From: 1, To: 3, Term: 2, Commit: 3, Index: 50})
+	eventually(t, "leader recognized", func() bool { return r.n.Status().LeaderID == 1 })
+	send := func(m raftpb.Message, extra int64) error {
+		b, size := frame(t, m, "GOOD-image")
+		return r.n.ReceiveSnapshot(t.Context(), "g", b, size+extra)
+	}
+	bad := placeholder(t, testImageID, 50, 2)
+	bad.Commit = 50
+	meta, _, err := parseSnapshot(bad.Snapshot.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(meta.Peers, 3)
+	bad.Snapshot.Data, err = frameSnapshotMeta(meta, wireOverhead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if send(bad, 0) == nil || r.n.Status().Recovering {
+		t.Fatal("discarded state despite missing local peer record")
+	}
+	stale := placeholder(t, testImageID, 3, 1)
+	if send(stale, 0) == nil || r.n.Status().Recovering {
+		t.Fatal("accepted stale index")
+	}
+	good := placeholder(t, testImageID, 50, 2)
+	good.Commit = 3 // B has the entries but has not learned a later commit.
+	if send(good, 1) == nil || r.n.Status().Recovering {
+		t.Fatal("released the only local state before the other voter could supply a replacement")
+	}
+	good.Commit = 50
+	broken := placeholder(t, testImageID, 50, 2)
+	broken.Commit = 50
+	broken.Snapshot.Metadata.ConfState.Learners = []uint64{3} // also a voter
+	if send(broken, 1) == nil || r.n.Status().Recovering {
+		t.Fatal("released state for a conflicting ConfState")
+	}
+	if send(good, 1) == nil || !r.n.Status().Recovering {
+		t.Fatal("truncated body did not fence the store")
+	}
+	step(raftpb.Message{Type: raftpb.MsgTimeoutNow, From: 1, To: 3, Term: 2})
+	step(raftpb.Message{Type: raftpb.MsgApp, From: 1, To: 3, Term: 2, Index: 3, LogTerm: 1, Commit: 4, Entries: []raftpb.Entry{{Term: 2, Index: 4}}})
+	step(raftpb.Message{Type: raftpb.MsgHeartbeat, From: 2, To: 3, Term: 3, Commit: 4, Index: 51})
+	eventually(t, "new leader recognized", func() bool { return r.n.Status().LeaderID == 2 })
+	if send(good, 0) == nil {
+		t.Fatal("old-term image accepted")
+	}
+	r.stop(t)
+	if s := r.n.Status(); !s.Recovering || s.AppliedIndex != 3 || s.LastIndex != 3 || s.Term != 3 || r.m.releases != 1 || r.m.installs() != 0 {
+		t.Fatalf("fence failed: %+v releases=%d", s, r.m.releases)
+	}
+	if err := r.n.SaveRestart(); err == nil {
+		t.Fatal("saved an empty arena for restart")
+	}
+}

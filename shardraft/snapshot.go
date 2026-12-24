@@ -112,6 +112,9 @@ func CheckpointByteLimit(maxWireBytes int64) int64 {
 }
 
 func (n *Instance) maybeCheckpoint() error {
+	if n.recovering {
+		return nil
+	}
 	// A new learner rejects a snapshot from before its membership change.
 	bootstrap := n.awaitingBootstrapCheckpoint() && n.configIndex > 0
 	due := n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries

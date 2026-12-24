@@ -101,6 +101,7 @@ type Config struct {
 	CompactEntries         uint64
 	RetainEntries          *uint64
 	SnapshotDir            string
+	StreamRecovery         bool
 	RestartPath            string
 
 	Logger         *slog.Logger
@@ -264,7 +265,7 @@ func New(cfg Config) (*Node, error) {
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
 		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, CompactEntries: cfg.CompactEntries, RetainEntries: cfg.RetainEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
-		SnapshotDir: cfg.SnapshotDir, RestartPath: cfg.RestartPath,
+		SnapshotDir: cfg.SnapshotDir, StreamRecovery: cfg.StreamRecovery, RestartPath: cfg.RestartPath,
 		IdempotencyPolicy: policy, IdempotencyBytes: registryBytes,
 		SnapshotOnBootstrap: bootstrap,
 		SnapshotSendTimeout: cfg.SnapshotSendTimeout,

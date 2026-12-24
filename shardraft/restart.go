@@ -35,7 +35,7 @@ func (n *Instance) SaveRestart() error {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.lifecycle != 2 || n.workerCtx == nil || n.Status().LastError != "" {
+	if n.lifecycle != 2 || n.workerCtx == nil || n.Status().LastError != "" || n.recovering {
 		return errors.New("restart requires a successful stopped Run")
 	}
 	dir := filepath.Dir(path)

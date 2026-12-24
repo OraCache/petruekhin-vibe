@@ -99,6 +99,9 @@ type Config struct {
 	// SnapshotDir stages incoming streamed images in an existing directory.
 	// Empty keeps detached in-memory decoding before Raft acceptance.
 	SnapshotDir string
+	// StreamRecovery releases the follower arena before decoding a newer snapshot.
+	// Requires a streaming transport and a machine supporting ReleaseForRestore.
+	StreamRecovery bool
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
 	// Zero selects the default (1000 applied entries). Normal checkpoints
 	// retain up to 500 preceding log entries for follower catch-up by default.
@@ -312,6 +315,7 @@ type Status struct {
 	LastIndex      uint64
 	IsLearner      bool
 	Member         bool
+	Recovering     bool `json:",omitempty"`
 	// Ready means initialized and applied through a known committed position.
 	// It is not a promise of freshness or current quorum availability.
 	Ready              bool

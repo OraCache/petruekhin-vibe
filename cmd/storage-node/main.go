@@ -100,7 +100,7 @@ func main() {
 	flag.IntVar(&cfg.Replication.ReadLagLimit, "replication-read-lag-limit", 0, "unacknowledged changes that suspend replica reads (0: half the outbox limit, at least 1)")
 	flag.BoolVar(&cfg.Idempotency.Enabled, "idempotency-v1", false, "opt this member into Raft Group idempotency_v1")
 	flag.Int64Var(&cfg.Idempotency.MaxBytes, "idempotency-max-bytes", 0, "replicated idempotency registry budget (0: 8 MiB)")
-	storage := flag.String("snapshot-storage", "memory", "incoming Raft snapshot staging: memory or disk")
+	storage := flag.String("snapshot-storage", "memory", "incoming Raft snapshot staging: memory, disk or stream (experimental, bucket routing only)")
 	dir := flag.String("snapshot-dir", ".", "temporary directory for incoming disk snapshots")
 	flag.StringVar(&cfg.RestartPath, "restart-path", "", "unique one-shot state file; SIGUSR2 saves, other stops block reuse (default disabled)")
 	flag.Parse()
@@ -111,6 +111,8 @@ func main() {
 	cfg.Peers = peers
 	switch *storage {
 	case "memory":
+	case "stream":
+		cfg.StreamRecovery = true
 	case "disk":
 		if *dir == "" {
 			fmt.Fprintln(os.Stderr, "disk requires -snapshot-dir")
