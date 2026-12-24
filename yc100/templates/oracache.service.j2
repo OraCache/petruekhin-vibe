@@ -45,7 +45,7 @@ ExecStart=/opt/oracache/storage-node --node-id={{ inventory_hostname }} --peer-i
 {% else %}
   --retain-entries=5000 --compact-entries=10000 \
 {% endif %}
-  --snapshot-storage=disk --snapshot-dir=/var/lib/oracache \
+  --snapshot-storage=stream \
   --read-mode=leader-local --max-versions=1 --max-bytes=18000000000 --max-raft-wire-bytes=27917287424 \
 {% for id in [1, 2, 3] %}
 {% set peer = inventory_hostname.rsplit('-', 1)[0] ~ '-' ~ id %}

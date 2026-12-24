@@ -124,8 +124,8 @@
       delay: 1
       when: inventory_hostname in groups.gateways
 
-    - name: Verify the running executable and telemetry settings against the diagnostic build
-      when: diagnostic_build | default(false) | bool
+    - name: Verify live storage arguments on every run and telemetry on diagnostic builds
+      when: inventory_hostname in groups.storage or (diagnostic_build | default(false) | bool)
       block:
         - command: systemctl show -p MainPID --value oracache.service
           changed_when: false
@@ -135,6 +135,7 @@
 
         - command: "sha256sum {{ '/opt/oracache/ycbench' if inventory_hostname in groups.generators else '/proc/' ~ service_pid.stdout ~ '/exe' }}"
           register: actual_build
+          when: diagnostic_build | default(false) | bool
           changed_when: false
           failed_when: >-
             actual_build.rc != 0 or
@@ -150,24 +151,28 @@
                 import pathlib, sys
                 proc = pathlib.Path('/proc') / sys.argv[1]
                 env = set((proc / 'environ').read_bytes().decode().split(chr(0)))
-                args = set((proc / 'cmdline').read_bytes().decode().split(chr(0)))
+                args = (proc / 'cmdline').read_bytes().decode().split(chr(0))
                 required = {'BENCH_BATCH=1', 'OTEL_TRACES_SAMPLER_ARG=0.005',
                             'OTEL_TRACES_SAMPLER=parentbased_traceidratio',
                             'OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:19317',
                             'OTEL_EXPORTER_OTLP_INSECURE=true',
                             'PYROSCOPE_SERVER_ADDRESS=http://127.0.0.1:19340',
-                            'ORA_FLIGHT_PATH=/var/lib/oracache/flight.trace'}
+                            'ORA_FLIGHT_PATH=/var/lib/oracache/flight.trace'} if sys.argv[4] == '1' else set()
                 if sys.argv[2] == 'storage-node':
-                    required.update({'--raft-snapshot-timeout=5m', '--replication-parallelism=8', '--snapshot-storage=disk'})
+                    modes = [a for a in args if a.lstrip('-').partition('=')[0] == 'snapshot-storage']
+                    if modes != ['--snapshot-storage=stream']:
+                        sys.exit('Expected exactly one --snapshot-storage=stream')
+                    required.update({'--raft-snapshot-timeout=5m', '--replication-parallelism=8'})
                     if sys.argv[3].startswith('a-'):
                         required.update({'--ttl=30m', '--retain-entries=100000', '--compact-entries=110000'})
                     else:
                         required.update({'--retain-entries=5000', '--compact-entries=10000'})
-                missing = required - env - args
+                missing = required - env - set(args)
                 if missing:
                     sys.exit('Missing diagnostic settings: ' + str(sorted(missing)))
               - "{{ service_pid.stdout }}"
               - "{{ binary }}"
               - "{{ inventory_hostname }}"
+              - "{{ 1 if diagnostic_build | default(false) | bool else 0 }}"
           changed_when: false
           when: inventory_hostname in groups.gateways + groups.storage
