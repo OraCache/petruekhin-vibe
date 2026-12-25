@@ -10,10 +10,11 @@ import (
 )
 
 type raftMetrics struct {
-	replica    *Node
-	gauges     []*prometheus.Desc
-	stages     map[shardraft.TimingStage]prometheus.Observer
-	sendErrors prometheus.Counter
+	replica                       *Node
+	gauges                        []*prometheus.Desc
+	stages                        map[shardraft.TimingStage]prometheus.Observer
+	sendErrors                    prometheus.Counter
+	queueDrops, queueDroppedBytes prometheus.Counter
 }
 
 func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
@@ -37,6 +38,12 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 			prometheus.NewDesc("oracache_storage_keys", "Number of live keys in the local versioned Store.", nil, labels),
 			prometheus.NewDesc("oracache_storage_accounted_bytes", "Bytes charged to the local Store memory budget.", nil, labels),
 		},
+		queueDrops: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "oracache_raft_transport_queue_drops_total", Help: "Outbound Raft messages dropped because the local peer queue was full.", ConstLabels: labels,
+		}),
+		queueDroppedBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "oracache_raft_transport_queue_dropped_bytes_total", Help: "Encoded Raft bytes dropped at full peer queues, excluding streamed snapshot images.", ConstLabels: labels,
+		}),
 		sendErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "oracache_raft_transport_send_errors_total", Help: "Failed outbound Raft transport sends.", ConstLabels: labels,
 		}),
@@ -49,7 +56,7 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 		shardraft.StageCheckpoint: durations.WithLabelValues("checkpoint"),
 		shardraft.StageRestore:    durations.WithLabelValues("restore"),
 	}
-	reg.MustRegister(m, m.sendErrors)
+	reg.MustRegister(m, m.sendErrors, m.queueDrops, m.queueDroppedBytes)
 	return m
 }
 
@@ -85,6 +92,11 @@ func boolGauge(value bool) float64 {
 
 func (m *raftMetrics) ObserveDuration(stage shardraft.TimingStage, duration time.Duration) {
 	m.stages[stage].Observe(duration.Seconds())
+}
+
+func (m *raftMetrics) RecordQueueDrop(size int) {
+	m.queueDrops.Inc()
+	m.queueDroppedBytes.Add(float64(size))
 }
 
 func (m *raftMetrics) RecordSendError() { m.sendErrors.Inc() }

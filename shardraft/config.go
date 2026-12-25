@@ -75,7 +75,9 @@ type Config struct {
 	// SnapshotSendTimeout bounds outgoing MsgSnap transfers. Zero uses SendTimeout.
 	SnapshotSendTimeout time.Duration
 	MaxPending          int
-	MaxCommandBytes     int
+	// BoundedReplication limits outstanding appends and leaves queue space for heartbeats.
+	BoundedReplication bool
+	MaxCommandBytes    int
 	// MaxWireBytes bounds an incoming Raft message, including snapshots. Zero selects the default.
 	MaxWireBytes int64
 	// IdempotencyPolicy identifies the opt-in v1 settings shared by all members.
@@ -93,6 +95,13 @@ type Config struct {
 	Logger              raft.Logger
 	Observer            Observer
 	TTL                 time.Duration
+}
+
+func (c Config) peerQueueSize() int {
+	if c.BoundedReplication {
+		return 32
+	}
+	return 8
 }
 
 func (c Config) normalized() (Config, error) {
