@@ -45,6 +45,10 @@ type outgoing struct {
 	data     []byte
 	snapshot bool
 }
+type incoming struct {
+	message    raftpb.Message
+	receivedAt time.Time
+}
 type delivery struct {
 	to       uint64
 	snapshot bool
@@ -68,7 +72,7 @@ type Instance struct {
 	storage          *raft.MemoryStorage
 	peers            map[uint64]Peer
 	requests         chan request
-	incoming         chan raftpb.Message
+	incoming         chan incoming
 	deliveries       chan delivery
 	outbound         map[uint64]chan outgoing
 	stop             chan struct{}
@@ -154,7 +158,7 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 	n := &Instance{
 		cfg: cfg, wireGroup: cfg.GroupID, cache: cache, transport: transport, raw: raw, storage: storage, clockAnchor: time.Now(),
 		peers: make(map[uint64]Peer), requests: make(chan request),
-		incoming: make(chan raftpb.Message, 64), deliveries: make(chan delivery, 64),
+		incoming: make(chan incoming, 64), deliveries: make(chan delivery, 64),
 		outbound: make(map[uint64]chan outgoing), stop: make(chan struct{}), done: make(chan struct{}),
 		pending: make(map[requestID]*pendingRequest),
 		removed: make(map[uint64]bool), operations: make(map[string]membershipRecord),
@@ -315,7 +319,8 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 		case <-ticker.C:
 			n.raw.Tick()
 			n.expireRequests()
-		case m := <-n.incoming:
+		case msg := <-n.incoming:
+			m := msg.message
 			// Membership and local-message checks happen in Step. A stale network
 			// message rejected by the protocol does not fail the instance.
 			if !n.known.Load().(map[uint64]bool)[m.From] {
@@ -329,13 +334,17 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 				if m.Term == s.Term && m.From == s.Lead && s.RaftState == raft.StateFollower {
 					if n.leaderTerm != s.Term || n.leaderID != s.Lead {
 						n.leaderTerm, n.leaderID, n.leaderCommit = s.Term, s.Lead, 0
+						n.leaderUntil = time.Time{}
 					}
 					commit := m.Commit
 					if m.Type == raftpb.MsgHeartbeat {
 						commit = m.Index
 					}
 					n.leaderCommit = max(n.leaderCommit, commit)
-					n.leaderUntil = time.Now().Add(n.cfg.TickInterval * time.Duration(n.cfg.ElectionTicks))
+					// Concurrent Step calls can enqueue out of receipt order.
+					if until := msg.receivedAt.Add(n.cfg.TickInterval * time.Duration(n.cfg.ElectionTicks)); until.After(n.leaderUntil) {
+						n.leaderUntil = until
+					}
 				}
 			}
 		case d := <-n.deliveries:
@@ -383,6 +392,7 @@ func (n *Instance) Close() error {
 // Step is the receiving transport boundary. It accepts only messages addressed
 // to this peer from configured peers in this group, never local control messages.
 func (n *Instance) Step(ctx context.Context, group string, data []byte) error {
+	receivedAt := time.Now()
 	if group != n.wireGroup {
 		return status.Error(codes.InvalidArgument, "wrong Raft group or incompatible FSM configuration")
 	}
@@ -401,7 +411,7 @@ func (n *Instance) Step(ctx context.Context, group string, data []byte) error {
 		return unavailable("instance is not running")
 	}
 	select {
-	case n.incoming <- m:
+	case n.incoming <- incoming{message: m, receivedAt: receivedAt}:
 		return nil
 	case <-ctx.Done():
 		return status.FromContextError(ctx.Err()).Err()
