@@ -279,7 +279,8 @@ type Status struct {
 	LastIndex      uint64
 	IsLearner      bool
 	Member         bool
-	// Ready means initialized and applied through a known committed position.
+	leaderUntil    time.Time
+	// Ready requires a fresh leader commit observation on followers.
 	// It is not a promise of freshness or current quorum availability.
 	Ready              bool
 	Running            bool

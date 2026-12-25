@@ -94,6 +94,10 @@ type Instance struct {
 	operations         map[string]membershipRecord
 	proposing          *MembershipChange
 	proposalTerm       uint64
+	leaderTerm         uint64
+	leaderID           uint64
+	leaderCommit       uint64
+	leaderUntil        time.Time
 	idempotencyEnabled bool
 	idempotencyClock   uint64
 	enableIndex        uint64
@@ -190,21 +194,21 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 }
 
 // Status returns the latest diagnostic snapshot, including in-progress apply.
-func (n *Instance) Status() Status { return *n.observed.Load() }
+func (n *Instance) Status() Status { return n.observed.Load().current() }
 
 // HeartbeatStatus returns the snapshot from the end of a Raft owner iteration.
 // It preserves the readiness observation used by Control Plane routing.
-func (n *Instance) HeartbeatStatus() Status { return n.heartbeat.Load().status }
+func (n *Instance) HeartbeatStatus() Status { return n.heartbeat.Load().status.current() }
 
 // HeartbeatState returns the status and membership from the same owner iteration.
 func (n *Instance) HeartbeatState() (Status, Membership) {
 	snapshot := n.heartbeat.Load()
-	return snapshot.status, snapshot.membership.clone()
+	return snapshot.status.current(), snapshot.membership.clone()
 }
 
 func (n *Instance) snapshot(running bool, lastError string) *Status {
 	s := n.raw.BasicStatus()
-	return &Status{IdempotencyEnabled: n.idempotencyEnabled, IdempotencyClock: n.idempotencyClock,
+	st := &Status{IdempotencyEnabled: n.idempotencyEnabled, IdempotencyClock: n.idempotencyClock,
 		RegionID: n.cfg.RegionID, ShardID: n.cfg.ShardID, GroupID: n.cfg.GroupID, PeerID: n.cfg.PeerID,
 		LastCheckpoint: n.lastCheckpoint, Role: s.RaftState.String(), Term: s.Term, LeaderID: s.Lead,
 		CommitIndex: s.Commit, AppliedIndex: n.applied, SnapshotIndex: n.snapshotIndex, LastIndex: n.lastIndex,
@@ -212,6 +216,19 @@ func (n *Instance) snapshot(running bool, lastError string) *Status {
 		Ready:   running && n.canServe() && !n.awaitingBootstrapCheckpoint() && s.Lead != 0 && n.applied >= s.Commit,
 		Running: running, LastError: lastError,
 	}
+	if st.Ready && s.RaftState != raft.StateLeader {
+		st.Ready = n.leaderTerm == s.Term && n.leaderID == s.Lead && n.applied >= n.leaderCommit && !n.leaderUntil.IsZero()
+		st.leaderUntil = n.leaderUntil
+	}
+	return st
+}
+
+// Expire even if the owner is blocked applying entries or restoring a snapshot.
+func (s Status) current() Status {
+	if !s.leaderUntil.IsZero() && !time.Now().Before(s.leaderUntil) {
+		s.Ready = false
+	}
+	return s
 }
 
 func (n *Instance) publish(running bool, lastError string) {
@@ -306,6 +323,20 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 			}
 			if err := n.raw.Step(m); err != nil && err != raft.ErrStepPeerNotFound && err != raft.ErrProposalDropped {
 				return err
+			}
+			if m.Type == raftpb.MsgApp || (m.Type == raftpb.MsgHeartbeat && m.Index != 0) {
+				s := n.raw.BasicStatus()
+				if m.Term == s.Term && m.From == s.Lead && s.RaftState == raft.StateFollower {
+					if n.leaderTerm != s.Term || n.leaderID != s.Lead {
+						n.leaderTerm, n.leaderID, n.leaderCommit = s.Term, s.Lead, 0
+					}
+					commit := m.Commit
+					if m.Type == raftpb.MsgHeartbeat {
+						commit = m.Index
+					}
+					n.leaderCommit = max(n.leaderCommit, commit)
+					n.leaderUntil = time.Now().Add(n.cfg.TickInterval * time.Duration(n.cfg.ElectionTicks))
+				}
 			}
 		case d := <-n.deliveries:
 			if d.err != nil {
@@ -521,6 +552,7 @@ func (n *Instance) processReady() error {
 			readStateAt = time.Now()
 		}
 		if !raft.IsEmptySnap(rd.Snapshot) {
+			n.leaderUntil = time.Time{}
 			n.observed.Store(n.snapshot(true, ""))
 			started := time.Now()
 			err := n.restoreSnapshot(rd.Snapshot.Data)
@@ -552,6 +584,10 @@ func (n *Instance) processReady() error {
 		// Marshal before handing data to workers; RawNode messages must not be
 		// marshalled concurrently with subsequent Ready/Advance calls.
 		for _, m := range rd.Messages {
+			// Heartbeat Commit must stay capped at Match; etcd/raft v3.6 ignores heartbeat Index.
+			if m.Type == raftpb.MsgHeartbeat {
+				m.Index = n.raw.BasicStatus().Commit
+			}
 			data, err := m.Marshal()
 			if err != nil {
 				return err
