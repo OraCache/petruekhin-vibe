@@ -75,6 +75,11 @@ type machine struct {
 	staging      *bucket
 	applied      uint64
 	ready        bool
+
+	// A lost source view aborts reads, never a committed state transition.
+	pages                []exportPage
+	base                 uint64
+	nextPage, totalPages uint32
 }
 
 // StoreConfig reports effective limits, including defaults resolved by Store.
@@ -86,7 +91,7 @@ func StoreConfig(c store.Config) *spb.StoreConfig {
 // after an election, including while a bucket transfer waits for evictions.
 func (m *machine) RaftConfig() string {
 	c := m.data.Config()
-	return fmt.Sprintf("sharding/v5 %q %q %q %q %q %d %d %d %d %d %d %d",
+	return fmt.Sprintf("sharding/v6 %q %q %q %q %q %d %d %d %d %d %d %d",
 		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit, m.ttlMillis, m.receiptLimit, m.initial)
 }
 
