@@ -303,6 +303,38 @@ func TestForwarderWaitsForReopenedBucket(t *testing.T) {
 	}
 }
 
+func TestForwarderLimitsBucketWaiters(t *testing.T) {
+	const key = "k"
+	router, _ := beforeLastCutover(t, "eu", partition.Of(key, partition.DefaultCount))
+	node := &fakeNode{err: status.Error(codes.FailedPrecondition, "BUCKET_SWITCHING")}
+	f := &gateway.Forwarder{
+		Router: router, MaxWaiting: 1,
+		Dial: func(string) (pb.CacheGatewayClient, error) { return node, nil },
+	}
+	for i := 0; i < 2; i++ {
+		outer, cancelOuter := context.WithCancel(t.Context())
+		inner, cancelInner := context.WithCancel(t.Context())
+		var overflow error
+		req := &pb.PutRequest{Key: key}
+		waiting := false
+		f.OnRouteChange = func() {
+			if waiting {
+				cancelInner()
+				return
+			}
+			waiting = true
+			_, overflow = f.Put(inner, req)
+			cancelOuter()
+		}
+		_, err := f.Put(outer, req)
+		cancelInner()
+		cancelOuter()
+		if status.Code(err) != codes.Canceled || status.Code(overflow) != codes.ResourceExhausted {
+			t.Fatalf("waiting request: %v; overflow: %v", err, overflow)
+		}
+	}
+}
+
 func TestPollerAppliesFullSnapshotAndSendsContractFields(t *testing.T) {
 	t.Parallel()
 	router := newRouter(t)

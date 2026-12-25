@@ -42,13 +42,14 @@ type Forwarder struct {
 	// and caches the connection.
 	Dial           func(addr string) (pb.CacheGatewayClient, error)
 	MaxAttempts    int           // default 12
+	MaxWaiting     int           // requests waiting for bucket rerouting; default 256
 	Timeout        time.Duration // hard cap on one request; the caller's deadline applies too, earlier wins; default 10s
 	AttemptTimeout time.Duration // per forwarded call; default 3s
 	Backoff        time.Duration // pause after a full unsuccessful round; default 150ms
 	Logger         *slog.Logger
 	Metrics        *Metrics
 	OnRouteChange  func() // schedules a background refresh for a new leader or bucket owner
-	waiting        atomic.Int32
+	waiting        atomic.Int64
 
 	mu        sync.Mutex
 	conns     map[string]*grpc.ClientConn
@@ -301,7 +302,7 @@ func (f *Forwarder) forwardKey(parent context.Context, key string, write, localO
 		}
 		if !queued {
 			defer f.waiting.Add(-1)
-			if f.waiting.Add(1) > 256 {
+			if f.waiting.Add(1) > int64(orDefault(f.MaxWaiting, 256)) {
 				return status.Error(codes.ResourceExhausted, "gateway switch queue full")
 			}
 			queued = true

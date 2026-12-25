@@ -45,9 +45,14 @@ func main() {
 		listen         = flag.String("listen", "", "client gRPC address (empty serves diagnostics only)")
 		statusListen   = flag.String("status-listen", defaultStatusListen, `HTTP address for /routes, /healthz and /metrics ("none" disables)`)
 		warmupManifest = flag.String("warmup-manifest", "", "local snapshot manifest to require before opening client gRPC")
+		maxWaiting     = flag.Int("max-waiting", 0, "maximum requests waiting for bucket rerouting (0: default 256)")
 		warmupReplicas = flag.Int("warmup-replicas", defaultWarmupReplicas, "ready voters required per group when a warmup manifest is set")
 	)
 	flag.Parse()
+	if *maxWaiting < 0 {
+		fmt.Fprintln(os.Stderr, "-max-waiting must be nonnegative")
+		os.Exit(2)
+	}
 	if *region == "" || *nodeID == "" {
 		fmt.Fprintln(os.Stderr, "-region and -node-id are required")
 		os.Exit(2)
@@ -121,7 +126,7 @@ func main() {
 			logger.Error("client gRPC listen", "address", *listen, "error", err)
 			os.Exit(1)
 		}
-		done, stopRPC := serveGateway(listener, poller, metrics, logger)
+		done, stopRPC := serveGateway(listener, poller, metrics, logger, *maxWaiting)
 		defer stopRPC()
 		serveErr = done
 		logger.Info("api-gateway client endpoint listening", "address", listener.Addr().String())
@@ -148,8 +153,8 @@ func main() {
 	}
 }
 
-func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger) (<-chan error, func()) {
-	forwarder := &gateway.Forwarder{Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
+func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger, maxWaiting int) (<-chan error, func()) {
+	forwarder := &gateway.Forwarder{Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics, MaxWaiting: maxWaiting}
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus())))
 	gatewayv1.RegisterCacheGatewayServer(server, forwarder)
 	if poller.Admin != nil {
