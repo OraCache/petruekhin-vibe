@@ -28,6 +28,7 @@ import (
 	replicationv1 "github.com/OraCache/oracache/gen/replication/v1"
 	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
+	"github.com/OraCache/oracache/internal/bidi"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpmetrics"
@@ -55,6 +56,7 @@ type Peer struct {
 }
 
 type Config struct {
+	Bidi     bool // expose the internal Gateway stream on the storage listener
 	NodeID   string
 	Region   string
 	ShardID  uint32
@@ -343,15 +345,17 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
-		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
-	))
+	intercept := n.cacheInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus()))
+	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(intercept))
 	gateway := shardraft.GatewayServer(n.inst)
 	if cfg.BucketRouting {
 		bpb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
 		gateway = &cacheServer{CacheGatewayServer: gateway, n: n}
 	}
 	pb.RegisterCacheGatewayServer(n.grpcSrv, gateway)
+	if cfg.Bidi {
+		bidi.RegisterPipeServer(n.grpcSrv, &pipeServer{cache: gateway, intercept: intercept})
+	}
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	spb.RegisterReadBatchServiceServer(n.grpcSrv, ttlReceiver)
 	if rc.SourceRegion != "" {
